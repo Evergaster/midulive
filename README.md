@@ -75,7 +75,7 @@ Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: 
 
 ### Microphone noise reduction
 
-Run `forge run` and turn on **Noise reduction** in **Settings → Audio**. Midulive uses [nnnoiseless](https://github.com/nglmercer/nnnoiseless) to run RNNoise on the microphone and saves the switch in your profile.
+Run `forge run` and turn on **Noise reduction** in **Settings → Audio**. RNNoise is built in. The same panel offers FastEnhancer Tiny, Base, and Small after you set up ONNX Runtime and the model files. See [FastEnhancer setup](docs/DEVELOPMENT.md#fastenhancer-microphone-models).
 
 Run `forge run -- --selftest --noise-filter` to measure noise reduction through the mix used for recording and streaming. The test feeds synthetic noise into the microphone and system audio inputs separately.
 

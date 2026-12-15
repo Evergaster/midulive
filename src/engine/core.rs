@@ -778,6 +778,11 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "noise-filter")]
+    pub fn active_mic_noise_model(&self) -> Option<crate::config::NoiseModel> {
+        self.inner.mixer.active_mic_noise_model()
+    }
+
     pub fn apply_audio(&self, audio: &AudioSettings) {
         let mixer = &self.inner.mixer;
         mixer.mic.set_volume(audio.mic_volume);
@@ -801,7 +806,7 @@ impl Engine {
             }
         }
         #[cfg(feature = "noise-filter")]
-        mixer.set_mic_noise_filter(audio.mic_enabled && audio.mic_noise_filter);
+        mixer.set_mic_noise_filter((audio.mic_enabled && audio.mic_noise_filter).then_some(audio.mic_noise_model));
         // Audio del sistema
         if audio.system_enabled != sessions.system.is_some() {
             if let Some(old) = sessions.system.take() {

@@ -3,6 +3,8 @@
 use super::flv::{self, MediaPacket};
 #[cfg(feature = "noise-filter")]
 use super::noise_filter::MicNoiseFilter;
+#[cfg(feature = "noise-filter")]
+use crate::config::NoiseModel;
 use super::seams::AudioEncoderHandle;
 use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
@@ -840,7 +842,12 @@ impl Mixer {
         let generation = self.mic.noise_filter_generation.load(Ordering::Acquire);
         let gain = self.mic.gain();
         self.mic.mix_with_gain(mix, block_time, if gain == 0.0 { 0.0 } else { 1.0 }, false);
-        filter.process(mix, generation, discontinuity);
+        if let Err(error) = filter.process(mix, generation, discontinuity) {
+            log::warn!("FastEnhancer {}: {error}; usando RNNoise", filter.requested.name());
+            *filter = MicNoiseFilter::fallback(filter.requested);
+            mix.fill(0.0);
+            return;
+        }
         if gain == 0.0 || self.mic.muted.load(Ordering::Relaxed) {
             mix.fill(0.0);
             return;
@@ -856,13 +863,19 @@ impl Mixer {
     }
 
     #[cfg(feature = "noise-filter")]
-    pub fn set_mic_noise_filter(&self, enabled: bool) {
-        let mut filter = self.noise_filter.lock();
-        if enabled {
-            filter.get_or_insert_with(MicNoiseFilter::new);
-        } else {
-            *filter = None;
+    pub fn set_mic_noise_filter(&self, model: Option<NoiseModel>) {
+        if self.noise_filter.lock().as_ref().map(|filter| filter.requested) == model {
+            return;
         }
+        // Cargar el modelo y preparar la sesión no debe bloquear la mezcla.
+        let filter = model.map(MicNoiseFilter::new);
+        let previous = std::mem::replace(&mut *self.noise_filter.lock(), filter);
+        drop(previous);
+    }
+
+    #[cfg(feature = "noise-filter")]
+    pub fn active_mic_noise_model(&self) -> Option<NoiseModel> {
+        self.noise_filter.lock().as_ref().map(MicNoiseFilter::active_model)
     }
 
     /// Añade una entrada a la mezcla mientras siga viva.
@@ -919,14 +932,14 @@ impl Mixer {
 
     pub fn shutdown(&self) {
         #[cfg(feature = "noise-filter")]
-        self.set_mic_noise_filter(false);
+        self.set_mic_noise_filter(None);
         self.running.store(false, Ordering::Relaxed);
     }
 }
 
 /// Mide la ruta que usan la grabación y el directo, con ruido sintético a 48 kHz.
 #[cfg(feature = "noise-filter")]
-pub(crate) fn measure_noise_filter() -> (f64, f64, f64) {
+pub(crate) fn measure_noise_filter(model: NoiseModel) -> Result<(f64, f64, f64, Duration)> {
     const SETTLE_BLOCKS: usize = 20;
     const MEASURE_BLOCKS: usize = 80;
     let mut seed = 7u32;
@@ -938,7 +951,7 @@ pub(crate) fn measure_noise_filter() -> (f64, f64, f64) {
             hiss + hum
         })
         .collect();
-    let level = |filter: bool, mic: bool| {
+    let level = |filter: Option<NoiseModel>, mic: bool| {
         let mixer = Mixer::new(AudioInput::default());
         mixer.mic.set_voice_processing(true);
         mixer.set_mic_noise_filter(filter);
@@ -948,16 +961,29 @@ pub(crate) fn measure_noise_filter() -> (f64, f64, f64) {
         let mut mix = [0.0; BLOCK_FRAMES * CHANNELS];
         let mut power = 0.0;
         let block_time = Instant::now();
+        let mut mix_time = Duration::ZERO;
         for (index, block) in signal.enumerate() {
             input.push_interleaved(block, 1, None);
+            let started = Instant::now();
             mixer.process(&mut mix, block_time, false);
+            let elapsed = started.elapsed();
             if index >= SETTLE_BLOCKS {
+                mix_time += elapsed;
                 power += mix.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>();
             }
         }
-        10.0 * (power / (MEASURE_BLOCKS * BLOCK_FRAMES * CHANNELS) as f64).max(1e-20).log10()
+        if let Some(model) = filter
+            && mixer.active_mic_noise_model() != Some(model)
+        {
+            bail!("{}: se activó RNNoise. Revisa ORT_DYLIB_PATH y los modelos del perfil.", model.name());
+        }
+        let db = 10.0 * (power / (MEASURE_BLOCKS * BLOCK_FRAMES * CHANNELS) as f64).max(1e-20).log10();
+        Ok((db, mix_time / MEASURE_BLOCKS as u32))
     };
-    (level(false, true), level(true, true), level(true, false) - level(false, false))
+    let mic_dry = level(None, true)?.0;
+    let (mic_wet, mix_time) = level(Some(model), true)?;
+    let system_change = level(Some(model), false)?.0 - level(None, false)?.0;
+    Ok((mic_dry, mic_wet, system_change, mix_time))
 }
 
 #[cfg(test)]
@@ -967,7 +993,7 @@ mod tests {
     #[cfg(feature = "noise-filter")]
     #[test]
     fn rnnoise_reduces_mic_noise_in_the_final_mix_and_leaves_system_audio_alone() {
-        let (mic_dry, mic_wet, system_change) = measure_noise_filter();
+        let (mic_dry, mic_wet, system_change, _) = measure_noise_filter(NoiseModel::Rnnoise).unwrap();
         assert!(mic_dry - mic_wet >= 6.0, "mic: {mic_dry:.1} dBFS → {mic_wet:.1} dBFS");
         assert_eq!(system_change, 0.0, "system: {system_change:.1} dB");
     }

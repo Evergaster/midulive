@@ -9,6 +9,8 @@ use crate::config::{
     RateControl,
     RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
 };
+#[cfg(feature = "noise-filter")]
+use crate::config::NoiseModel;
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -1410,20 +1412,57 @@ impl SettingsView {
         let outputs = audio_device_choices(&m.playback.connected, m.playback.default.as_ref(), &audio.monitor_output_device, || {
             tr("Salida guardada (no conectada)", "Saved output (not connected)").into()
         });
+        #[cfg(feature = "noise-filter")]
+        let active_noise_model = m.engine.active_mic_noise_model();
         let cx: &App = cx;
         #[cfg(feature = "noise-filter")]
         let noise_filter = {
             row(
                 tr("Reducción de ruido", "Noise reduction"),
                 Some(tr(
-                    "Reduce el ruido de fondo del micrófono con RNNoise.",
-                    "Reduces microphone background noise with RNNoise.",
+                    "Reduce el ruido de fondo del micrófono.",
+                    "Reduces microphone background noise.",
                 )),
                 Switch::new("mic-noise-filter").checked(audio.mic_noise_filter).disabled(!audio.mic_enabled).on_change(
                     on(main, |m, on: &bool, _, cx| {
                         m.config.audio.mic_noise_filter = *on;
                         m.audio_changed(cx);
                     }),
+                ),
+                cx,
+            )
+        };
+        #[cfg(feature = "noise-filter")]
+        let noise_model = {
+            let help = if active_noise_model.is_some_and(|active| active != audio.mic_noise_model) {
+                tr(
+                    "Se está usando RNNoise. Revisa ONNX Runtime y los modelos del perfil.",
+                    "RNNoise is active. Check ONNX Runtime and the profile models.",
+                )
+            } else {
+                tr(
+                    "FastEnhancer requiere ONNX Runtime y el modelo en el perfil.",
+                    "FastEnhancer requires ONNX Runtime and the model in the profile.",
+                )
+            };
+            row(
+                tr("Modelo de reducción de ruido", "Noise reduction model"),
+                Some(help),
+                choice(
+                    "mic-noise-model",
+                    main,
+                    vec![
+                        ("RNNoise".into(), NoiseModel::Rnnoise),
+                        ("FastEnhancer Tiny".into(), NoiseModel::Tiny),
+                        ("FastEnhancer Base".into(), NoiseModel::Base),
+                        ("FastEnhancer Small".into(), NoiseModel::Small),
+                    ],
+                    audio.mic_noise_model,
+                    !audio.mic_enabled,
+                    |m, model, cx| {
+                        m.config.audio.mic_noise_model = model;
+                        m.audio_changed(cx);
+                    },
                 ),
                 cx,
             )
@@ -1469,6 +1508,8 @@ impl SettingsView {
                     ),
                     #[cfg(feature = "noise-filter")]
                     noise_filter,
+                    #[cfg(feature = "noise-filter")]
+                    noise_model,
                 ],
                 cx,
             ))

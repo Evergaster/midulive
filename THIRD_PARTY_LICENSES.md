@@ -63,12 +63,12 @@ only to identify each service, and is not affiliated with or endorsed by any of 
 
 ## Rust crates
 
-- [MIT License](#MIT) (631)
+- [MIT License](#MIT) (633)
 - [Apache License 2.0](#Apache-2.0) (39)
 - [Unicode License v3](#Unicode-3.0) (24)
 - [BSD 2-Clause "Simplified" License](#BSD-2-Clause) (20)
-- [BSD 3-Clause "New" or "Revised" License](#BSD-3-Clause) (11)
-- [ISC License](#ISC) (7)
+- [BSD 3-Clause "New" or "Revised" License](#BSD-3-Clause) (12)
+- [ISC License](#ISC) (8)
 - [BSD Zero Clause License](#0BSD) (2)
 - [Creative Commons Zero v1.0 Universal](#CC0-1.0) (2)
 - [zlib License](#Zlib) (2)
@@ -3060,6 +3060,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Usada por:
 
 - [nnnoiseless 0.2.0](https://crates.io/crates/nnnoiseless)
+- [nnnoiseless 0.2.0](https://crates.io/crates/nnnoiseless)
 
 ```
 Copyright (c) 2020, Joe Neeman
@@ -3517,6 +3518,7 @@ THIS SOFTWARE.
 Usada por:
 
 - [libloading 0.8.9](https://github.com/nagisa/rust_libloading/)
+- [libloading 0.9.1](https://github.com/nagisa/rust_libloading/)
 
 ```
 Copyright © 2015, Simonas Kazlauskas
@@ -10698,6 +10700,39 @@ Usada por:
 MIT License
 
 Copyright (c) 2023 dAxpeDDa
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### <a id="MIT"></a>MIT License
+
+Usada por:
+
+- [ort-sys 2.0.0-rc.12](https://github.com/pykeio/ort)
+- [ort 2.0.0-rc.12](https://github.com/pykeio/ort)
+
+```
+MIT License
+
+Copyright (c) 2023-2026 pyke.io
+Copyright (c) 2020 Nicolas Bigaouette
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

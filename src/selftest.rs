@@ -13,7 +13,7 @@ use std::time::Duration;
 pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|arg| arg == "--noise-filter") {
         #[cfg(feature = "noise-filter")]
-        return check_noise_filter();
+        return check_noise_filter(args);
         #[cfg(not(feature = "noise-filter"))]
         {
             eprintln!("{}", crate::i18n::tr("Esta compilación no incluye el filtro de ruido.", "This build has no noise filter."));
@@ -379,18 +379,38 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 #[cfg(feature = "noise-filter")]
-fn check_noise_filter() -> i32 {
+fn check_noise_filter(args: &[String]) -> i32 {
+    use crate::config::NoiseModel;
     use crate::engine::audio;
-    use crate::i18n::tr;
 
-    println!("{}", tr("Prueba de RNNoise con ruido sintético en la mezcla final.", "RNNoise test with synthetic noise in the final mix."));
-    let (mic_dry, mic_wet, system_change) = audio::measure_noise_filter();
+    let model = if let Some(index) = args.iter().position(|arg| arg == "--noise-model") {
+        let Some(model) = NoiseModel::ALL.into_iter()
+            .find(|model| args.get(index + 1).is_some_and(|name| name == model.name()))
+        else {
+            eprintln!("--noise-model: rnnoise, tiny, base, small");
+            return 1;
+        };
+        model
+    } else {
+        NoiseModel::Rnnoise
+    };
+    let name = model.name();
+    println!("{}", trf!("Prueba de {name} con ruido sintético en la mezcla final.", "{name} test with synthetic noise in the final mix."));
+    let (mic_dry, mic_wet, system_change, mix_time) = match audio::measure_noise_filter(model) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
     let reduction = mic_dry - mic_wet;
     println!("{}", trf!(
         "Micrófono de {mic_dry:.1} a {mic_wet:.1} dBFS RMS ({reduction:.1} dB de reducción).",
         "Microphone from {mic_dry:.1} to {mic_wet:.1} dBFS RMS ({reduction:.1} dB reduction)."
     ));
     println!("{}", trf!("Cambio en el audio del sistema de {system_change:.2} dB.", "System audio change of {system_change:.2} dB."));
+    let mix_ms = mix_time.as_secs_f64() * 1000.0;
+    println!("{}", trf!("Tiempo medio de mezcla por bloque: {mix_ms:.2} ms.", "Mean mix time per block: {mix_ms:.2} ms."));
     i32::from(reduction < 6.0 || system_change != 0.0)
 }
 

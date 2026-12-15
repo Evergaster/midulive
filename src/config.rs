@@ -557,6 +557,30 @@ impl Default for OutputSettings {
 
 pub const AUDIO_BITRATES: [u32; 5] = [96, 128, 160, 192, 256];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoiseModel {
+    #[default]
+    Rnnoise,
+    Tiny,
+    Base,
+    Small,
+}
+
+#[cfg(feature = "noise-filter")]
+impl NoiseModel {
+    pub const ALL: [Self; 4] = [Self::Rnnoise, Self::Tiny, Self::Base, Self::Small];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rnnoise => "rnnoise",
+            Self::Tiny => "tiny",
+            Self::Base => "base",
+            Self::Small => "small",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
@@ -571,6 +595,7 @@ pub struct AudioSettings {
     /// y que la voz sature al acercarse o subir el tono).
     pub voice_processing: bool,
     pub mic_noise_filter: bool,
+    pub mic_noise_model: NoiseModel,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
@@ -586,6 +611,7 @@ impl Default for AudioSettings {
             mic_muted: false,
             voice_processing: true,
             mic_noise_filter: false,
+            mic_noise_model: NoiseModel::default(),
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
