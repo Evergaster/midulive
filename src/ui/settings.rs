@@ -1434,11 +1434,15 @@ impl SettingsView {
         };
         #[cfg(feature = "noise-filter")]
         let noise_model = {
-            let help = if active_noise_model.is_some_and(|active| active != audio.mic_noise_model) {
+            let help = if active_noise_model == Some(NoiseModel::Rnnoise)
+                && audio.mic_noise_model != NoiseModel::Rnnoise
+            {
                 tr(
                     "Se está usando RNNoise. Revisa ONNX Runtime y los modelos del perfil.",
                     "RNNoise is active. Check ONNX Runtime and the profile models.",
                 )
+            } else if let Some(active) = active_noise_model.filter(|_| audio.mic_noise_model == NoiseModel::Auto) {
+                active.label()
             } else {
                 tr(
                     "FastEnhancer requiere ONNX Runtime y el modelo en el perfil.",
@@ -1451,12 +1455,7 @@ impl SettingsView {
                 choice(
                     "mic-noise-model",
                     main,
-                    vec![
-                        ("RNNoise".into(), NoiseModel::Rnnoise),
-                        ("FastEnhancer Tiny".into(), NoiseModel::Tiny),
-                        ("FastEnhancer Base".into(), NoiseModel::Base),
-                        ("FastEnhancer Small".into(), NoiseModel::Small),
-                    ],
+                    NoiseModel::all().map(|model| (model.label().into(), model)).collect(),
                     audio.mic_noise_model,
                     !audio.mic_enabled,
                     |m, model, cx| {

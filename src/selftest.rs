@@ -384,10 +384,11 @@ fn check_noise_filter(args: &[String]) -> i32 {
     use crate::engine::audio;
 
     let model = if let Some(index) = args.iter().position(|arg| arg == "--noise-model") {
-        let Some(model) = NoiseModel::ALL.into_iter()
+        let Some(model) = NoiseModel::all()
             .find(|model| args.get(index + 1).is_some_and(|name| name == model.name()))
         else {
-            eprintln!("--noise-model: rnnoise, tiny, base, small");
+            let models: Vec<_> = NoiseModel::all().map(NoiseModel::name).collect();
+            eprintln!("--noise-model: {}", models.join(", "));
             return 1;
         };
         model

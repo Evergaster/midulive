@@ -48,6 +48,14 @@ fn main() {
     if std::env::var_os("Malloc").is_none() {
         relaunch_with_env("Malloc", "1");
     }
+    #[cfg(feature = "noise-filter")]
+    if std::env::var_os("ORT_DYLIB_PATH").is_none_or(|path| path.is_empty()) {
+        let filename = if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" };
+        let library = config::Config::path().with_file_name("onnxruntime").join(filename);
+        if library.is_file() && let Ok(library) = library.canonicalize() {
+            relaunch_with_env("ORT_DYLIB_PATH", &library);
+        }
+    }
     logging::init();
     log::info!(
         "Midulive {} · {} {} · {}",
@@ -93,11 +101,12 @@ fn main() {
 
 /// Reemplaza el proceso por el mismo ejecutable, con los mismos argumentos y
 /// `key=value` en el entorno. Sólo vuelve si no se pudo (y se sigue sin ella).
-fn relaunch_with_env(key: &str, value: &str) {
+fn relaunch_with_env(key: &str, value: impl AsRef<std::ffi::OsStr>) {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return };
     let mut args = std::env::args_os();
     let arg0 = args.next().unwrap_or_else(|| exe.clone().into_os_string());
+    let value = value.as_ref();
     let error = std::process::Command::new(&exe).arg0(arg0).args(args).env(key, value).exec();
-    eprintln!("[WARN] No se pudo relanzar con {key}={value}: {error}");
+    eprintln!("[WARN] No se pudo relanzar con {key}={}: {error}", value.to_string_lossy());
 }

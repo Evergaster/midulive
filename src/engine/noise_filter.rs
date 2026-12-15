@@ -1,11 +1,11 @@
 //! Reducción de ruido del micrófono mono a 48 kHz.
 
 use crate::config::{Config, NoiseModel};
-use nnnoiseless::{DenoiseState, FRAME_SIZE, FastEnhancer, FastEnhancerError, FastEnhancerPreset};
+use nnnoiseless::{DenoiseState, FRAME_SIZE, FastEnhancer, FastEnhancerError};
 
 enum Backend {
     Rnnoise(Box<DenoiseState<'static>>),
-    FastEnhancer(Box<FastEnhancer>),
+    FastEnhancer(Box<FastEnhancer>, NoiseModel),
 }
 
 pub(super) struct MicNoiseFilter {
@@ -20,34 +20,36 @@ pub(super) struct MicNoiseFilter {
 
 impl MicNoiseFilter {
     pub(super) fn new(model: NoiseModel) -> Self {
-        let preset = match model {
-            NoiseModel::Rnnoise => return Self::rnnoise(),
-            NoiseModel::Tiny => FastEnhancerPreset::Tiny,
-            NoiseModel::Base => FastEnhancerPreset::Base,
-            NoiseModel::Small => FastEnhancerPreset::Small,
+        let candidates: &[NoiseModel] = match model {
+            NoiseModel::Rnnoise => return Self::fallback(model),
+            NoiseModel::Auto => &NoiseModel::FAST_ENHANCER,
+            _ => std::slice::from_ref(&model),
         };
-        let path = Config::path()
-            .with_file_name("models")
-            .join(format!("{}.onnx", preset.name()));
-        match FastEnhancer::from_path(preset, &path) {
-            Ok(state) => Self::with_backend(model, Backend::FastEnhancer(Box::new(state)), preset.hop_size()),
-            Err(error) => {
-                log::warn!(
-                    "FastEnhancer {} ({}): {error}; usando RNNoise",
+        let models_dir = Config::path().with_file_name("models");
+        for &candidate in candidates {
+            let Some(preset) = candidate.preset() else { continue };
+            let path = models_dir.join(format!("{}.onnx", preset.name()));
+            if model == NoiseModel::Auto && !path.is_file() {
+                continue;
+            }
+            match FastEnhancer::from_path(preset, &path) {
+                Ok(state) => return Self::with_backend(
+                    model,
+                    Backend::FastEnhancer(Box::new(state), candidate),
+                    preset.hop_size(),
+                ),
+                Err(error) => log::warn!("FastEnhancer {} ({}): {error}",
                     preset.name(),
                     path.display()
-                );
-                Self::fallback(model)
+                ),
             }
         }
+        log::warn!("FastEnhancer {}: usando RNNoise", model.name());
+        Self::fallback(model)
     }
 
     pub(super) fn fallback(requested: NoiseModel) -> Self {
         Self::with_backend(requested, Backend::Rnnoise(DenoiseState::new()), FRAME_SIZE)
-    }
-
-    fn rnnoise() -> Self {
-        Self::fallback(NoiseModel::Rnnoise)
     }
 
     fn with_backend(requested: NoiseModel, backend: Backend, hop: usize) -> Self {
@@ -67,22 +69,26 @@ impl MicNoiseFilter {
     pub(super) fn active_model(&self) -> NoiseModel {
         match self.backend {
             Backend::Rnnoise(_) => NoiseModel::Rnnoise,
-            Backend::FastEnhancer(_) => self.requested,
+            Backend::FastEnhancer(_, model) => model,
         }
     }
 
     fn priming_frames(&self) -> usize {
         match &self.backend {
             Backend::Rnnoise(state) => state.latency_frames(),
-            // FastEnhancer ya descarta sus muestras iniciales sin alinear.
-            Backend::FastEnhancer(_) => 0,
+            Backend::FastEnhancer(state, _) => {
+                // Completa el primer hop parcial de la salida alineada de FastEnhancer.
+                let preset = state.preset();
+                let hop = preset.hop_size();
+                (hop - preset.delay_samples() % hop) % hop
+            }
         }
     }
 
     fn reset(&mut self) {
         match &mut self.backend {
             Backend::Rnnoise(state) => state.reset(),
-            Backend::FastEnhancer(state) => state.reset(),
+            Backend::FastEnhancer(state, _) => state.reset(),
         }
         self.output.fill(0.0);
         self.position = 0;
@@ -127,11 +133,16 @@ impl MicNoiseFilter {
                     self.output.fill(0.0);
                 }
             }
-            Backend::FastEnhancer(state) => {
-                // En Tiny, Base y Small el retardo es un hop completo.
+            Backend::FastEnhancer(state, _) => {
                 self.output.clear();
                 state.process(&self.input, &mut self.output)?;
+                let padding = if self.output.is_empty() {
+                    0
+                } else {
+                    std::mem::take(&mut self.priming)
+                };
                 self.output.resize(self.input.len(), 0.0);
+                self.output.rotate_right(padding);
             }
         }
         Ok(())
@@ -145,7 +156,7 @@ mod tests {
 
     #[test]
     fn rnnoise_streams_across_mixer_blocks_and_forgets_previous_mic_audio() {
-        let mut filter = MicNoiseFilter::rnnoise();
+        let mut filter = MicNoiseFilter::new(NoiseModel::Rnnoise);
         let mut seed = 1u32;
         let dry: Vec<f32> = (0..10 * BLOCK_FRAMES)
             .map(|_| {

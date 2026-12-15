@@ -21,7 +21,7 @@ dirs = "7.0.0"
 getrandom = "0.3"
 gpui-kit = "0.10.0"
 log = "0.4.35"
-nnnoiseless = { git = "https://github.com/nglmercer/nnnoiseless", rev = "55e59e969d2e2250cacad22e46c4c69a3e9f16e7", default-features = false, features = ["fastenhancer"], optional = true }
+nnnoiseless = { git = "https://github.com/nglmercer/nnnoiseless", rev = "fe84adb2e6b839c6ff496ee9a215cf35ec7c0ba7", default-features = false, features = ["fastenhancer"], optional = true }
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
 rustix = { version = "1", features = ["event", "fs"] }

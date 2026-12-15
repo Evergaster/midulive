@@ -565,18 +565,67 @@ pub enum NoiseModel {
     Tiny,
     Base,
     Small,
+    Tono9,
+    Sala75,
+    Mix90,
+    #[serde(rename = "medium-speech-v9")]
+    SpeechV9,
+    Rts,
+    Dry,
+    Auto,
 }
 
 #[cfg(feature = "noise-filter")]
 impl NoiseModel {
-    pub const ALL: [Self; 4] = [Self::Rnnoise, Self::Tiny, Self::Base, Self::Small];
+    pub const FAST_ENHANCER: [Self; 9] = [
+        Self::Tiny, Self::Base, Self::Small, Self::Tono9, Self::Sala75,
+        Self::Mix90, Self::SpeechV9, Self::Rts, Self::Dry,
+    ];
+
+    pub fn all() -> impl Iterator<Item = Self> {
+        [Self::Rnnoise, Self::Auto].into_iter().chain(Self::FAST_ENHANCER)
+    }
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Rnnoise => "rnnoise",
-            Self::Tiny => "tiny",
-            Self::Base => "base",
-            Self::Small => "small",
+            Self::Auto => "auto",
+            _ => match self.preset() {
+                Some(preset) => preset.name(),
+                None => unreachable!(),
+            },
+        }
+    }
+
+    pub const fn preset(self) -> Option<nnnoiseless::FastEnhancerPreset> {
+        use nnnoiseless::FastEnhancerPreset as Preset;
+        Some(match self {
+            Self::Rnnoise | Self::Auto => return None,
+            Self::Tiny => Preset::Tiny,
+            Self::Base => Preset::Base,
+            Self::Small => Preset::Small,
+            Self::Tono9 => Preset::Tono9,
+            Self::Sala75 => Preset::Sala75,
+            Self::Mix90 => Preset::Mix90,
+            Self::SpeechV9 => Preset::SpeechV9,
+            Self::Rts => Preset::Rts,
+            Self::Dry => Preset::Dry,
+        })
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rnnoise => "RNNoise",
+            Self::Auto => "FastEnhancer Auto",
+            Self::Tiny => "FastEnhancer Tiny",
+            Self::Base => "FastEnhancer Base",
+            Self::Small => "FastEnhancer Small",
+            Self::Tono9 => "FastEnhancer Tono9",
+            Self::Sala75 => "FastEnhancer Sala75",
+            Self::Mix90 => "FastEnhancer Mix90",
+            Self::SpeechV9 => "FastEnhancer Speech V9",
+            Self::Rts => "FastEnhancer RTS",
+            Self::Dry => "FastEnhancer Dry",
         }
     }
 }

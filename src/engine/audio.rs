@@ -843,7 +843,7 @@ impl Mixer {
         let gain = self.mic.gain();
         self.mic.mix_with_gain(mix, block_time, if gain == 0.0 { 0.0 } else { 1.0 }, false);
         if let Err(error) = filter.process(mix, generation, discontinuity) {
-            log::warn!("FastEnhancer {}: {error}; usando RNNoise", filter.requested.name());
+            log::warn!("FastEnhancer {}: {error}; usando RNNoise", filter.active_model().name());
             *filter = MicNoiseFilter::fallback(filter.requested);
             mix.fill(0.0);
             return;
@@ -973,7 +973,9 @@ pub(crate) fn measure_noise_filter(model: NoiseModel) -> Result<(f64, f64, f64, 
             }
         }
         if let Some(model) = filter
-            && mixer.active_mic_noise_model() != Some(model)
+            && !mixer.active_mic_noise_model().is_some_and(|active| {
+                active == model || (model == NoiseModel::Auto && active.preset().is_some())
+            })
         {
             bail!("{}: se activó RNNoise. Revisa ORT_DYLIB_PATH y los modelos del perfil.", model.name());
         }

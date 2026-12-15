@@ -18,15 +18,15 @@ forge test                   # tests, including UI tests in a headless window (r
 
 ## FastEnhancer microphone models
 
-In **Settings → Audio**, enable **Noise reduction** and select **FastEnhancer Tiny**, **Base**, or **Small**. The 48 kHz models are about 145 kB, 441 kB, and 867 kB, respectively. Existing profiles default to RNNoise.
+In **Settings → Audio**, enable **Noise reduction** and select a FastEnhancer model or **FastEnhancer Auto**. Auto tries installed presets in order, starting with Tiny, Base, and Small. Existing profiles default to RNNoise.
 
-1. Install the CPU build of [ONNX Runtime 1.24 or later](https://github.com/microsoft/onnxruntime/releases) for your OS and architecture. Set `ORT_DYLIB_PATH` to the absolute path of its shared library before launching Midulive.
-2. Put `tiny.onnx`, `base.onnx`, or `small.onnx` from the [pinned model directory](https://github.com/nglmercer/nnnoiseless/tree/55e59e969d2e2250cacad22e46c4c69a3e9f16e7/web/public/models) in the `models` subdirectory alongside your `config.json`. The default profile is `${XDG_CONFIG_HOME:-~/.config}/midulive` on Linux and `~/Library/Application Support/Midulive` on macOS. If you set `MIDULIVE_CONFIG_DIR`, use that directory.
+1. Install the CPU build of [ONNX Runtime 1.24 or later](https://github.com/microsoft/onnxruntime/releases) for your OS and architecture. Midulive detects `onnxruntime/libonnxruntime.so` (Linux) or `onnxruntime/libonnxruntime.dylib` (macOS) inside the profile at launch. To use a different installation, set `ORT_DYLIB_PATH` to the absolute path to its shared library.
+2. Put the files you want from the [pinned 48 kHz model directory](https://github.com/nglmercer/nnnoiseless/tree/fe84adb2e6b839c6ff496ee9a215cf35ec7c0ba7/web/public/models) in the `models` subdirectory alongside your `config.json`. Tiny, Base, and Small together are 1.45 MB. The other six are about 2.09 MB each. The default profile is `${XDG_CONFIG_HOME:-~/.config}/midulive` on Linux and `~/Library/Application Support/Midulive` on macOS. If you set `MIDULIVE_CONFIG_DIR`, use that directory.
 
 Midulive validates the weights against the preset's SHA-256 and uses RNNoise if the model or runtime fails. The settings panel shows the fallback. After fixing the setup, toggle noise reduction off and on to retry. Use the same launch environment for this headless check, which reports noise reduction and average mixer processing time per 1024-sample block:
 
 ```sh
-forge run -- --selftest --noise-filter --noise-model tiny
+forge run -- --selftest --noise-filter --noise-model auto
 ```
 
 ## Experimental local MCP
