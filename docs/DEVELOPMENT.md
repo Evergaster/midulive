@@ -9,12 +9,24 @@ forge run --release          # run
 forge test                   # tests, including UI tests in a headless window (run them in debug)
 ./scripts/bundle.sh          # build dist/Midulive.app, sign it and install it in /Applications
 ./scripts/package-linux.sh     # build dist/Midulive-X.Y.Z-linux-amd64.deb (Linux)
+./scripts/package-rpm.sh       # build dist/Midulive-X.Y.Z-linux-x86_64.rpm (Fedora; needs rpm-build)
 ./scripts/make-icon.py       # regenerate the pixel-art icon (resources/AppIcon.icns)
 ./scripts/licenses.sh        # regenerate THIRD_PARTY_LICENSES.md after changing dependencies
 ./scripts/release.sh 0.2.0   # publish a release (see below)
 ```
 
 `bundle.sh` signs with the **Developer ID Application** certificate in your keychain, or else the first code-signing identity (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
+
+### Fedora RPM
+
+On Fedora, install the packaging tools once (`sudo dnf install rpm-build`) and build the native RPM:
+
+```sh
+./scripts/package-rpm.sh
+sudo dnf install ./dist/Midulive-0.4.0-linux-x86_64.rpm
+```
+
+The package installs `/usr/bin/midulive`, the desktop entry, the icon and the license files. It declares the ELF library requirements automatically and recommends `xdg-desktop-portal`, `pipewire`, `wireplumber` and `ffmpeg`.
 
 
 ### VA-API en Linux
