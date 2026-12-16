@@ -819,12 +819,14 @@ impl Compositor {
         self.chat_rect = None;
         let mut layers = Vec::with_capacity(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
-            if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+            if !source.visible || !source.kind.is_visual() || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 // Puede seguir viéndose en el otro lienzo: aquí ya no hay que prepararla.
                 self.feeds.remove(&source.id);
                 continue;
             }
             let frame = match &source.kind {
+                // Ya se descartó arriba con `is_visual`: sólo aporta audio.
+                SourceKind::ApplicationAudio(_) => None,
                 SourceKind::TwitchAlerts(style) => {
                     self.compose_twitch_alerts(source, style);
                     continue;

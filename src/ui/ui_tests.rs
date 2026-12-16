@@ -252,6 +252,95 @@ fn settings_body_is_not_rebuilt_by_preview_frames(cx: &mut TestAppContext) {
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+#[gpui_kit::test]
+fn application_audio_source_is_audio_only_and_its_editor_renders(cx: &mut TestAppContext) {
+    use crate::config::ApplicationAudio;
+    // Ventana alta: el canal «Audio de las aplicaciones» queda dentro del
+    // área visible y el desplegable se puede pulsar de verdad.
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let options = gpui_kit::WindowOptions {
+        window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+            origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+            size: gpui_kit::size(gpui_kit::px(1400.), gpui_kit::px(1400.)),
+        })),
+        ..gpui_kit::WindowOptions::default()
+    };
+    let (handle, shell) = cx
+        .update(|cx| {
+            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(test_config(), window, cx)))
+        })
+        .expect("open window");
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let audio = ApplicationAudio {
+        app: "aplicacion-de-prueba".into(),
+        stream: "flujo.wav".into(),
+        serial: None,
+        ..Default::default()
+    };
+    let id = main.update(cx, |m, cx| {
+        m.add_source("Audio de aplicación".into(), SourceKind::ApplicationAudio(audio), cx)
+    });
+    main.read_with(cx, |m, _| {
+        let source = m.source(id).unwrap();
+        assert!(!source.kind.is_visual(), "no tiene imagen en el lienzo");
+        assert!(!source.kind.supports_crop() && !source.kind.supports_effects());
+        assert_eq!(source.kind.type_label(), "Audio de aplicación");
+    });
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| dialogs::edit_source(m, id, window, cx));
+        frame(window, cx);
+        frame(window, cx);
+        window.close_dialog(cx);
+    })
+    .unwrap();
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn each_application_source_can_be_controlled_independently_from_the_mixer(cx: &mut TestAppContext) {
+    use crate::config::ApplicationAudio;
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let audio = |app: &str| {
+        SourceKind::ApplicationAudio(ApplicationAudio { app: app.into(), stream: format!("{app}.wav"), ..Default::default() })
+    };
+    let zen = main.update(cx, |m, cx| m.add_source("Zen — YouTube".into(), audio("Zen"), cx));
+    let spotify = main.update(cx, |m, cx| m.add_source("Spotify".into(), audio("Spotify"), cx));
+    main.read_with(cx, |m, _| {
+        let listed = m.application_audio_sources();
+        assert_eq!(listed.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Zen — YouTube", "Spotify"]);
+        assert!(listed.iter().all(|s| !s.muted && (s.volume - 1.0).abs() < 0.001));
+        assert!(m.app_audio_sliders.contains_key(&zen) && m.app_audio_sliders.contains_key(&spotify));
+    });
+    // Silenciar Zen no toca a Spotify ni al silencio general del bus.
+    main.update(cx, |m, cx| m.set_application_audio_muted(zen, true, cx));
+    main.update(cx, |m, cx| m.set_application_audio_volume(zen, 0.4, cx));
+    main.read_with(cx, |m, _| {
+        let state = |id| match &m.source(id).unwrap().kind {
+            SourceKind::ApplicationAudio(audio) => (audio.volume, audio.muted),
+            _ => panic!("no es una fuente de aplicación"),
+        };
+        assert_eq!(state(zen), (0.4, true), "Zen queda silenciada y con su volumen");
+        assert_eq!(state(spotify), (1.0, false), "Spotify sigue sonando igual");
+        assert!(!m.config.audio.app_muted, "el bus general no se silencia");
+    });
+    main.update(cx, |m, cx| m.set_application_audio_volume(spotify, 0.75, cx));
+    main.read_with(cx, |m, _| {
+        let state = |id| match &m.source(id).unwrap().kind {
+            SourceKind::ApplicationAudio(audio) => (audio.volume, audio.muted),
+            _ => panic!("no es una fuente de aplicación"),
+        };
+        assert_eq!(state(zen), (0.4, true));
+        assert_eq!(state(spotify), (0.75, false));
+    });
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
 /// El editor de una fuente y el panel de GPU tienen alto variable: van medidos
 /// y cacheados, así que los frames del preview no los rehacen; un cambio de la
 /// app, sí. El hueco que reservan es el alto natural de su contenido.
@@ -334,7 +423,7 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let meters = shell.read_with(cx, |shell, _| shell.dock_meters());
     let before = shell.read_with(cx, |shell, cx| shell.dock_renders(cx));
     meters.update(cx, |m, cx| {
-        m.db = [-6., -3., -30., -12., 0., -60.];
+        m.db = [-6., -3., -30., -12., -48., -48., 0., -60.];
         cx.notify();
     });
     cx.update_window(handle, |_, window, cx| {

@@ -528,6 +528,9 @@ pub struct OutputSettings {
     /// Baja el bitrate de vídeo mientras algún destino está saturado y lo
     /// recupera poco a poco cuando la red se normaliza.
     pub dynamic_bitrate: bool,
+    /// Graba las pistas de micrófono, sistema y aplicación por separado (además
+    /// de la mezcla final), para poder editarlas después.
+    pub record_multitrack: bool,
 }
 
 impl Default for OutputSettings {
@@ -551,6 +554,7 @@ impl Default for OutputSettings {
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
             dynamic_bitrate: true,
+            record_multitrack: true,
         }
     }
 }
@@ -573,6 +577,10 @@ pub struct AudioSettings {
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
+    /// Volumen del bus de las fuentes «Audio de aplicación».
+    pub app_volume: f32,
+    /// Silencia todas las fuentes «Audio de aplicación».
+    pub app_muted: bool,
 }
 
 impl Default for AudioSettings {
@@ -589,6 +597,8 @@ impl Default for AudioSettings {
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
+            app_volume: 1.0,
+            app_muted: false,
         }
     }
 }
@@ -849,6 +859,49 @@ impl Countdown {
     }
 }
 
+/// «Audio de aplicación»: el sonido de una aplicación concreta (PipeWire en
+/// Linux) entra en la mezcla como una fuente más, con su propio volumen y mute.
+/// No se dibuja: sólo aporta audio mientras la fuente está visible.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApplicationAudio {
+    /// Aplicación elegida (`application.name`), p. ej. «zen».
+    pub app: String,
+    /// Flujo concreto (`media.name`) si la aplicación tiene varios; vacío = cualquiera.
+    pub stream: String,
+    /// `object.serial` del flujo en PipeWire al elegirlo: sólo es una pista
+    /// para reencontrar el mismo flujo cuando el servidor lo recrea.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<u32>,
+    /// Volumen de esta fuente (1 = sin tocar).
+    pub volume: f32,
+    /// Silencia esta fuente.
+    pub muted: bool,
+}
+
+impl Default for ApplicationAudio {
+    fn default() -> Self {
+        Self { app: String::new(), stream: String::new(), serial: None, volume: 1.0, muted: false }
+    }
+}
+
+impl ApplicationAudio {
+    /// ¿Tiene una aplicación elegida?
+    pub fn is_selected(&self) -> bool {
+        !self.app.trim().is_empty()
+    }
+
+    /// Texto visible del flujo elegido: «app» o «app — flujo».
+    pub fn label(&self) -> String {
+        let (app, stream) = (self.app.trim(), self.stream.trim());
+        if stream.is_empty() || stream == app {
+            app.to_string()
+        } else {
+            format!("{app} — {stream}")
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
     Display {
@@ -881,6 +934,9 @@ pub enum SourceKind {
     Browser(BrowserSource),
     /// Suscripciones y regalos de Twitch: sólo salen en la emisión de Twitch.
     TwitchAlerts(TwitchAlertStyle),
+    /// Audio de una aplicación: sin imagen, sólo suma sonido a la mezcla
+    /// mientras la fuente está visible.
+    ApplicationAudio(ApplicationAudio),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1278,7 +1334,13 @@ impl SourceKind {
                 | SourceKind::Chat(_)
                 | SourceKind::ChatFeed(_)
                 | SourceKind::TwitchAlerts(_)
+                | SourceKind::ApplicationAudio(_)
         )
+    }
+
+    /// Fuentes que se dibujan en el lienzo. El audio de aplicación no tiene imagen.
+    pub fn is_visual(&self) -> bool {
+        !matches!(self, SourceKind::ApplicationAudio(_))
     }
 
     /// Fuentes con imagen propia: admiten máscara, borde y sombra.
@@ -1313,6 +1375,7 @@ impl SourceKind {
             SourceKind::ChatFeed(_) => "Chat",
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
+            SourceKind::ApplicationAudio(_) => tr("Audio de aplicación", "Application audio"),
         }
     }
 }

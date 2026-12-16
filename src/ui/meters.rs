@@ -117,16 +117,17 @@ fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, no
 
 pub struct Meters {
     engine: Engine,
-    /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R.
-    pub db: [f32; 6],
+    /// Nivel mostrado (dB): micro L/R, sistema L/R, aplicación L/R, máster L/R.
+    pub db: [f32; 8],
     mic_live: bool,
     system_live: bool,
+    app_live: bool,
     /// El micrófono llega recortado del dispositivo.
     pub mic_clipping: bool,
     /// Pico retenido de cada barra (dB).
-    held: [f32; 6],
+    held: [f32; 8],
     /// Niveles del último repintado.
-    drawn: [f32; 6],
+    drawn: [f32; 8],
     last: Instant,
     /// Último frame del preview (marca el ritmo mientras llegan).
     last_preview: Option<Instant>,
@@ -153,10 +154,11 @@ impl InputSignal {
 }
 
 impl Meters {
-    pub fn input_signals(&self) -> [InputSignal; 2] {
+    pub fn input_signals(&self) -> [InputSignal; 3] {
         [
             InputSignal::from_meter(self.mic_live, self.db[0], self.db[1]),
             InputSignal::from_meter(self.system_live, self.db[2], self.db[3]),
+            InputSignal::from_meter(self.app_live, self.db[4], self.db[5]),
         ]
     }
 
@@ -184,12 +186,13 @@ impl Meters {
         .detach();
         Self {
             engine,
-            db: [FLOOR_DB; 6],
+            db: [FLOOR_DB; 8],
             mic_live: false,
             system_live: false,
+            app_live: false,
             mic_clipping: false,
-            held: [FLOOR_DB; 6],
-            drawn: [FLOOR_DB; 6],
+            held: [FLOOR_DB; 8],
+            drawn: [FLOOR_DB; 8],
             last: Instant::now(),
             last_preview: None,
         }
@@ -219,12 +222,16 @@ impl Meters {
         self.last = now;
         let raw = self.engine.levels();
         let previous_signals = self.input_signals();
-        let peaks = [raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1];
+        let peaks = [
+            raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.app.0, raw.app.1, raw.master.0, raw.master.1,
+        ];
         let mut changed = self.mic_live != raw.mic_live
             || self.system_live != raw.system_live
+            || self.app_live != raw.app_live
             || self.mic_clipping != raw.mic_clipping;
         self.mic_live = raw.mic_live;
         self.system_live = raw.system_live;
+        self.app_live = raw.app_live;
         self.mic_clipping = raw.mic_clipping;
         for ((shown, held), peak) in self.db.iter_mut().zip(&mut self.held).zip(peaks) {
             *held = hold(*held, to_db(peak), dt);

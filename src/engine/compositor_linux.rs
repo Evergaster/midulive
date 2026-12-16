@@ -213,10 +213,12 @@ impl Compositor {
         self.chat_rect = None;
         let mut layers = Vec::with_capacity(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
-            if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+            if !source.visible || !source.kind.is_visual() || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 continue;
             }
             match &source.kind {
+                // Ya se descartó arriba con `is_visual`: sólo aporta audio.
+                SourceKind::ApplicationAudio(_) => {}
                 SourceKind::Color { rgb } => {
                     self.note_size(source.id, (source.w, source.h));
                     layers.push(layer(

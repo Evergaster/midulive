@@ -116,6 +116,17 @@ pub fn run(args: &[String]) -> i32 {
         scene.sources.push(src);
         config.audio.system_enabled = true;
     }
+    if args.iter().any(|a| a == "--display-full") {
+        // Diagnóstico: solo la pantalla, a lienzo completo (sirve para capturas de
+        // la ventana real de Midulive sin recortes ni superposiciones).
+        use crate::engine::devices;
+        let display_id = args.iter().position(|a| a == "--display-id").and_then(|i| args.get(i + 1)?.parse().ok())
+            .or_else(|| devices::list_shareable().displays.first().map(|d| d.id))
+            .unwrap_or_else(devices::main_display_id);
+        scene.sources.clear();
+        let display = SourceKind::Display { display_id, show_cursor: false, uuid: None };
+        scene.sources.push(Source::new("Pantalla", display, canvas));
+    }
     if let Some(id) = args.iter().position(|a| a == "--window").and_then(|i| args.get(i + 1)) {
         let window = SourceKind::Window { window_id: id.parse().unwrap_or(0), title: String::new() };
         let mut src = Source::new("Ventana", window, canvas);
@@ -166,6 +177,38 @@ pub fn run(args: &[String]) -> i32 {
             source.effects.shadow = true;
         }
         source.effects.remove_background = args.iter().any(|a| a == "--remove-bg");
+    }
+    if args.iter().any(|a| a == "--stems") {
+        // Grabación multipista: activa el micrófono (el tono de prueba va a esa
+        // entrada) y el audio del sistema para que el MP4 lleve la mezcla final
+        // más una pista separada por cada uno.
+        config.audio.mic_enabled = true;
+        config.audio.system_enabled = true;
+    }
+    // Fuentes «Audio de aplicación»: una por cada `--app-audio <serial>`.
+    let app_serials: Vec<u32> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| arg.as_str() == "--app-audio")
+        .filter_map(|(i, _)| args.get(i + 1).and_then(|value| value.parse::<u32>().ok()))
+        .collect();
+    if !app_serials.is_empty() {
+        let streams = ::platform::app_audio::list_streams();
+        for serial in app_serials {
+            match streams.iter().find(|stream| stream.serial == serial) {
+                Some(stream) => {
+                    let audio = crate::config::ApplicationAudio {
+                        app: stream.app.clone(),
+                        stream: stream.stream.clone(),
+                        serial: Some(serial),
+                        ..Default::default()
+                    };
+                    let name = audio.label();
+                    scene.sources.push(Source::new(name, SourceKind::ApplicationAudio(audio), canvas));
+                }
+                None => eprintln!("No hay ningún flujo de audio de aplicación con el serial {serial}"),
+            }
+        }
     }
     if args.iter().any(|a| a == "--mic") {
         config.audio.mic_enabled = true;
@@ -283,7 +326,7 @@ pub fn run(args: &[String]) -> i32 {
             println!("t={}s resincronización solicitada", i + 1);
         }
         // A mitad de prueba se cambia la escena para verificar la recomposición en vivo.
-        if i == secs / 2 {
+        if i == secs / 2 && !args.iter().any(|a| a == "--display-full") {
             let mut scene = config.scenes[0].clone();
             scene.sources[0].kind = SourceKind::Color { rgb: 0x166534 };
             if transition {

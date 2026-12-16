@@ -5,9 +5,10 @@
 //! su codificador y su reparto a destinos; el audio se codifica una sola vez y
 //! va a todos (salvo a los que lo piden a otra frecuencia).
 
-use super::audio::{Mixer, SAMPLE_RATE};
+use super::audio::{self, AudioInput, Mixer, SAMPLE_RATE};
 use super::capture::{CaptureKey, FrameSlot, MaskedSlot};
 use super::compositor::{Compositor, GpuResources, SourceFrame, Target};
+use super::CaptureControl;
 use super::enhanced::{EnhancedState, Interleaver};
 use super::flv::{self, MediaPacket, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
@@ -222,8 +223,9 @@ impl CaptureSession for Reopening {
 
 struct CaptureEntry {
     slot: Arc<FrameSlot>,
-    /// Sólo en vídeos: silencio y bucle, que se ajustan sin reiniciar.
-    video: Option<Arc<VideoControl>>,
+    /// Control en vivo de las capturas que aportan audio (vídeo y aplicaciones):
+    /// volumen, silencio y bucle se ajustan sin reiniciar la captura.
+    control: Option<CaptureControl>,
     /// Sólo mientras alguna fuente visible de esta captura quita el fondo.
     segmenter: Option<SegmentationHandle>,
     _session: CaptureSessionHandle,
@@ -251,9 +253,11 @@ pub struct DestStats {
 pub struct Levels {
     pub mic: (f32, f32),
     pub system: (f32, f32),
+    pub app: (f32, f32),
     pub master: (f32, f32),
     pub mic_live: bool,
     pub system_live: bool,
+    pub app_live: bool,
     /// El micrófono llega recortado del dispositivo (ver `AudioInput::clipping`).
     pub mic_clipping: bool,
 }
@@ -397,7 +401,58 @@ pub struct Engine {
 
 /// ¿Se ve la fuente en algún lienzo activo?
 fn shown(source: &Source, vertical: bool) -> bool {
+    if !source.kind.is_visual() {
+        // Fuentes sólo de audio: no tienen lienzo, cuentan con su visibilidad.
+        return source.visible;
+    }
     source.visible || (vertical && source.layout(Canvas::Vertical).visible)
+}
+
+/// Pistas separadas para la grabación multipista: micrófono y sistema si están
+/// activos, y una por cada fuente «Audio de aplicación» configurada en
+/// cualquier escena (así una fuente que empiece a sonar a mitad de grabación
+/// ya tiene su pista). La mezcla final siempre va en la pista 0.
+fn record_stems(config: &Config) -> Vec<(audio::Stem, String)> {
+    if !config.output.record_multitrack {
+        return Vec::new();
+    }
+    let mut stems = Vec::new();
+    if config.audio.mic_enabled {
+        stems.push((audio::Stem::Mic, "Microphone".to_string()));
+    }
+    if config.audio.system_enabled {
+        stems.push((audio::Stem::System, "System Audio".to_string()));
+    }
+    let mut seen_sources: Vec<u64> = Vec::new();
+    let mut used_names: Vec<String> = stems.iter().map(|(_, name)| name.clone()).collect();
+    for scene in &config.scenes {
+        for source in &scene.sources {
+            let SourceKind::ApplicationAudio(audio) = &source.kind else { continue };
+            if !audio.is_selected() || seen_sources.contains(&source.id) {
+                continue;
+            }
+            seen_sources.push(source.id);
+            let base = if source.name.trim().is_empty() { audio.label() } else { source.name.trim().to_string() };
+            let name = unique_audio_track_name(&base, &mut used_names);
+            stems.push((audio::Stem::Application(source.id), name));
+        }
+    }
+    stems
+}
+
+/// Nombre de pista único y corto para el MP4 (los editores lo muestran como
+/// nombre de pista). Si se repite, añade « (2)», « (3)»…
+fn unique_audio_track_name(base: &str, used: &mut Vec<String>) -> String {
+    let base: String = base.trim().chars().take(48).collect();
+    let base = if base.is_empty() { "Application Audio".to_string() } else { base };
+    let mut name = base.clone();
+    let mut n = 2;
+    while used.iter().any(|existing| existing == &name) {
+        name = format!("{base} ({n})");
+        n += 1;
+    }
+    used.push(name.clone());
+    name
 }
 
 /// Capturas que conviene tener abiertas en directo aunque no se vean: las que
@@ -449,7 +504,7 @@ impl Inner {
             if entry._session.as_any().downcast_ref::<Reopening>().is_none() {
                 return;
             }
-            entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming);
+            entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.control.clone(), &inner.consuming);
         });
     }
 
@@ -495,13 +550,20 @@ impl Inner {
                 continue;
             }
             let slot = Arc::new(FrameSlot::default());
-            let control = matches!(key, CaptureKey::Video(_)).then(|| {
-                let control = Arc::new(VideoControl::default());
-                self.mixer.add_input(&control.audio);
-                control
-            });
+            let control = match key {
+                CaptureKey::Video(_) => {
+                    let control = Arc::new(VideoControl::default());
+                    self.mixer.add_input(&control.audio);
+                    Some(CaptureControl::Video(control))
+                }
+                #[cfg(target_os = "linux")]
+                CaptureKey::ApplicationAudio { .. } => {
+                    Some(CaptureControl::ApplicationAudio(Arc::new(AudioInput::default())))
+                }
+                _ => None,
+            };
             let session = super::start_capture(&key, slot.clone(), &video, control.clone(), &self.consuming);
-            captures.insert(key, CaptureEntry { slot, video: control, segmenter: None, _session: session });
+            captures.insert(key, CaptureEntry { slot, control, segmenter: None, _session: session });
         }
         for (key, entry) in captures.iter_mut() {
             let wanted = segmented.get(key).copied();
@@ -511,21 +573,62 @@ impl Inner {
                 });
             }
         }
-        // Varias fuentes pueden compartir un vídeo: suena si alguna no está
-        // silenciada y se repite si alguna lo pide.
+        // Varias fuentes pueden compartir una captura: suena si alguna no está
+        // silenciada, se repite si alguna lo pide y se queda con el volumen más
+        // alto de las que están activas.
         for (key, entry) in captures.iter() {
-            let (CaptureKey::Video(path), Some(control)) = (key, &entry.video) else { continue };
-            let (mut muted, mut looping) = (true, false);
+            match (key, &entry.control) {
+                (CaptureKey::Video(path), Some(CaptureControl::Video(control))) => {
+                    let (mut muted, mut looping) = (true, false);
+                    for source in &sources {
+                        if let SourceKind::Video { path: p, looping: l, muted: m } = &source.kind
+                            && p == path
+                        {
+                            muted &= *m;
+                            looping |= *l;
+                        }
+                    }
+                    control.audio.set_muted(muted);
+                    control.looping.store(looping, Ordering::Relaxed);
+                }
+                #[cfg(target_os = "linux")]
+                (CaptureKey::ApplicationAudio { app, stream, .. }, Some(CaptureControl::ApplicationAudio(input))) => {
+                    let mut volume: Option<f32> = None;
+                    for source in &sources {
+                        if let SourceKind::ApplicationAudio(audio) = &source.kind
+                            && audio.app.trim() == app
+                            && audio.stream.trim() == stream
+                            && !audio.muted
+                        {
+                            volume = Some(volume.map_or(audio.volume, |v| v.max(audio.volume)));
+                        }
+                    }
+                    input.set_muted(volume.is_none());
+                    input.set_volume(volume.unwrap_or(1.0).clamp(0.0, 2.0));
+                }
+                _ => {}
+            }
+        }
+        // Asocia cada captura de aplicación con las fuentes visibles que la
+        // usan: cada una tendrá su propia pista en la grabación multipista.
+        #[cfg(target_os = "linux")]
+        {
+            let mut channels: Vec<(Arc<AudioInput>, Vec<u64>)> = Vec::new();
             for source in &sources {
-                if let SourceKind::Video { path: p, looping: l, muted: m } = &source.kind
-                    && p == path
+                if let SourceKind::ApplicationAudio(audio) = &source.kind
+                    && audio.is_selected()
+                    && let Some(key) = CaptureKey::for_source(&source.kind)
+                    && let Some(entry) = captures.get(&key)
+                    && let Some(CaptureControl::ApplicationAudio(input)) = &entry.control
                 {
-                    muted &= *m;
-                    looping |= *l;
+                    if let Some((_, ids)) = channels.iter_mut().find(|(seen, _)| Arc::ptr_eq(seen, input)) {
+                        ids.push(source.id);
+                    } else {
+                        channels.push((input.clone(), vec![source.id]));
+                    }
                 }
             }
-            control.audio.set_muted(muted);
-            control.looping.store(looping, Ordering::Relaxed);
+            self.mixer.set_app_channels(channels);
         }
         // El render lee una instantánea inmutable, incluso mientras se abre una captura nueva.
         *self.capture_slots.lock() = Arc::new(captures.iter().map(|(key, entry)| {
@@ -782,6 +885,7 @@ impl Engine {
         mixer.mic.set_voice_processing(audio.voice_processing);
         mixer.system.set_volume(audio.system_volume);
         mixer.system.set_muted(audio.system_muted);
+        mixer.set_app_bus(audio.app_volume, audio.app_muted);
         let mut sessions = self.inner.audio_sessions.lock();
         // Micrófono
         let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());
@@ -1353,8 +1457,15 @@ impl Engine {
         }
         let (hub, info, requester) = self.ensure_recording_pipeline(config)?;
         let headers = hub.headers.lock().clone();
+        let stems = record_stems(config);
+        let stem_names: Vec<String> = stems.iter().map(|(_, name)| name.clone()).collect();
         let result = Recorder::start(
-            &config.output.record_dir, info, headers, requester.clone(), &self.inner.output_workers,
+            &config.output.record_dir,
+            info,
+            headers,
+            requester.clone(),
+            &self.inner.output_workers,
+            &stem_names,
         );
         match result {
             Ok(recorder) => {
@@ -1362,6 +1473,22 @@ impl Engine {
                 *self.inner.last_record_error.lock() = recorder.error.clone();
                 *hub.recorder.write() = Some(recorder);
                 hub.sync_headers();
+                // Pistas separadas: micrófono, sistema y una por cada fuente
+                // «Audio de aplicación». La mezcla final siempre va en la pista 0.
+                if !stems.is_empty() {
+                    let kinds: Vec<audio::Stem> = stems.iter().map(|(kind, _)| *kind).collect();
+                    let weak = Arc::downgrade(&hub);
+                    let sink = Box::new(move |index: usize, pkt: MediaPacket| {
+                        if let Some(hub) = weak.upgrade()
+                            && let Some(recorder) = hub.recorder.read().as_ref()
+                        {
+                            recorder.push_stem(index, &pkt);
+                        }
+                    });
+                    if let Err(e) = self.inner.mixer.start_stems(config.output.audio_bitrate_kbps, &kinds, sink) {
+                        log::warn!("No se pudo iniciar la grabación multipista: {e:#}");
+                    }
+                }
                 requester(None, KeyframeNeed::Now);
                 *self.inner.record_started.lock() = Some(Instant::now());
                 *self.inner.last_record_path.lock() = Some(path.clone());
@@ -1376,6 +1503,7 @@ impl Engine {
     }
 
     pub fn stop_record(&self) -> Option<PathBuf> {
+        self.inner.mixer.stop_stems();
         let mut path = None;
         let hubs: Vec<(Arc<Hub>, VideoEncoderHandle)> = {
             let guard = self.inner.session.lock();
@@ -1410,9 +1538,11 @@ impl Engine {
         Levels {
             mic: mixer.mic.take_peak(),
             system: mixer.system.take_peak(),
+            app: mixer.take_app_peak(),
             master: mixer.take_master_peak(),
             mic_live: mixer.mic.is_live(),
             system_live: mixer.system.is_live(),
+            app_live: mixer.app_live(),
             mic_clipping: mixer.mic.clipping(),
         }
     }
@@ -2271,6 +2401,35 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn multitrack_stems_get_one_named_track_per_application_source() {
+    let mut cfg = Config::default();
+    cfg.audio.mic_enabled = true;
+    cfg.audio.system_enabled = false;
+    cfg.output.record_multitrack = true;
+    let audio = |app: &str| {
+        SourceKind::ApplicationAudio(crate::config::ApplicationAudio { app: app.into(), ..Default::default() })
+    };
+    let first = Source::new("Zen — YouTube", audio("Zen"), (1920, 1080));
+    let second = Source::new("Spotify", audio("Spotify"), (1920, 1080));
+    let duplicate = Source::new("Spotify", audio("Spotify"), (1920, 1080));
+    let (id1, id2, id3) = (first.id, second.id, duplicate.id);
+    let active = cfg.active_scene;
+    cfg.scenes.iter_mut().find(|scene| scene.id == active).unwrap().sources = vec![first, second, duplicate];
+
+    let stems = record_stems(&cfg);
+    let names: Vec<&str> = stems.iter().map(|(_, name)| name.as_str()).collect();
+    assert_eq!(names, ["Microphone", "Zen — YouTube", "Spotify", "Spotify (2)"]);
+    assert_eq!(stems[0].0, audio::Stem::Mic);
+    assert_eq!(stems[1].0, audio::Stem::Application(id1));
+    assert_eq!(stems[2].0, audio::Stem::Application(id2));
+    assert_eq!(stems[3].0, audio::Stem::Application(id3));
+
+    cfg.output.record_multitrack = false;
+    assert!(record_stems(&cfg).is_empty());
 }
 
 #[cfg(test)]

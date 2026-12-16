@@ -51,6 +51,8 @@ pub mod vt;
 #[cfg(target_os = "macos")]
 pub mod web;
 
+pub mod app_audio;
+
 #[cfg(target_os = "linux")]
 #[path = "aac_linux.rs"]
 pub mod aac;

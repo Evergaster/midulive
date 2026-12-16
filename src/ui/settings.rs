@@ -1463,6 +1463,22 @@ impl SettingsView {
                             ),
                             app,
                         ),
+                        row(
+                            tr("Grabación multipista", "Multitrack recording"),
+                            Some(tr(
+                                "Además de la mezcla final, guarda una pista de audio separada por el micrófono, \
+                                 el audio del sistema y cada fuente «Audio de aplicación», para mezclarlas por separado después.",
+                                "In addition to the final mix, saves a separate audio track for the microphone, \
+                                 system audio and each “Application audio” source, so you can mix them separately later.",
+                            )),
+                            Switch::new("record-multitrack")
+                                .checked(m.config.output.record_multitrack)
+                                .on_change(on(&main, |m, on: &bool, _, cx| {
+                                    m.config.output.record_multitrack = *on;
+                                    m.settings_changed(cx);
+                                })),
+                            app,
+                        ),
                     ],
                     app,
                 )

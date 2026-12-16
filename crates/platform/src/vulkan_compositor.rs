@@ -1490,6 +1490,50 @@ fn fs_color(in: VertexOut) -> @location(0) vec4f {
 @group(0) @binding(3) var content_sampler: sampler;
 @group(0) @binding(4) var person_tex: texture_2d<f32>;
 
+// Muestreo con reducción: cuando la textura se dibuja más pequeña que su
+// tamaño nativo (más de 1 téxel por píxel de salida), una sola muestra
+// bilineal descarta téxeles y deja el texto sucio. Promediamos varios taps
+// colocados para que la varianza del filtro coincida con la de la caja de la
+// huella (≈ Lanczos en definición). En 1:1 es una sola muestra.
+fn sample_scaled(tex: texture_2d<f32>, uv: vec2f) -> vec4f {
+    let dims = vec2f(textureDimensions(tex, 0));
+    let step_x = dpdx(uv) * dims;
+    let step_y = dpdy(uv) * dims;
+    let foot = max(length(step_x), length(step_y));
+    if foot <= 1.42 {
+        return textureSampleLevel(tex, content_sampler, uv, 0.0);
+    }
+    if foot <= 3.0 {
+        // 2x2 taps bilineales a ±s con var(2 taps por eje) = 1/6 + s² = foot²/12.
+        let k = sqrt(max(1.0 / 12.0 - 1.0 / (6.0 * foot * foot), 0.0));
+        let dx = dpdx(uv) * k;
+        let dy = dpdy(uv) * k;
+        return 0.25 * (
+            textureSampleLevel(tex, content_sampler, uv - dx - dy, 0.0) +
+            textureSampleLevel(tex, content_sampler, uv + dx - dy, 0.0) +
+            textureSampleLevel(tex, content_sampler, uv - dx + dy, 0.0) +
+            textureSampleLevel(tex, content_sampler, uv + dx + dy, 0.0));
+    }
+    // Reducciones fuertes (miniaturas): rejilla 3x3 con varianza de caja.
+    let k = sqrt(max(1.0 / 8.0 - 1.0 / (4.0 * foot * foot), 0.0));
+    let gx = dpdx(uv) * k;
+    let gy = dpdy(uv) * k;
+    var sum = textureSampleLevel(tex, content_sampler, uv, 0.0);
+    for (var jy = -1; jy <= 1; jy = jy + 1) {
+        for (var jx = -1; jx <= 1; jx = jx + 1) {
+            if jx == 0 && jy == 0 {
+                continue;
+            }
+            let o = vec2f(
+                gx.x * f32(jx) + gy.x * f32(jy),
+                gx.y * f32(jx) + gy.y * f32(jy),
+            );
+            sum = sum + textureSampleLevel(tex, content_sampler, uv + o, 0.0);
+        }
+    }
+    return sum / 9.0;
+}
+
 fn person_alpha(alpha: f32, uv: vec2f) -> f32 {
     if layer.fx.z < 0.5 {
         return alpha;
@@ -1510,7 +1554,7 @@ fn fs_bgra(in: VertexOut) -> @location(0) vec4f {
     if layer.fx.y > 0.5 {
         return person_shadow_output(in.local, in.uv);
     }
-    let c = textureSample(plane_a_tex, content_sampler, in.uv);
+    let c = sample_scaled(plane_a_tex, in.uv);
     let alpha = person_alpha(c.a * layer.conversion.x, in.uv);
     return shaped_output(c.rgb, alpha, in.local);
 }
@@ -1540,8 +1584,8 @@ fn nv12_to_rgb(y: f32, cb: f32, cr: f32, video_range: f32, bt601: f32) -> vec3f 
 
 @fragment
 fn fs_nv12(in: VertexOut) -> @location(0) vec4f {
-    let y = textureSample(plane_a_tex, content_sampler, in.uv).r;
-    let uv = textureSample(plane_b_tex, content_sampler, in.uv).rg;
+    let y = sample_scaled(plane_a_tex, in.uv).r;
+    let uv = sample_scaled(plane_b_tex, in.uv).rg;
     let rgb = clamp(nv12_to_rgb(y, uv.x, uv.y, layer.conversion.y, layer.conversion.z), vec3f(0.0), vec3f(1.0));
     if layer.fx.y > 0.5 {
         return person_shadow_output(in.local, in.uv);

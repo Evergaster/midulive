@@ -5,7 +5,7 @@
 //! PipeWire/xdg-desktop-portal, V4L2 y PulseAudio/PipeWire viven en
 //! `crates/platform` conforme se van completando.
 
-use super::audio::AudioInput;
+use super::audio::{AudioInput, SAMPLE_RATE};
 use super::capture::{DisplayRef, FrameSlot};
 use crate::config::VideoSettings;
 use platform::mic::CaptureSource;
@@ -313,5 +313,37 @@ impl AvCapture {
         }
         (follow_default || current.is_none())
             && platform::mic::default_input_device().is_some_and(|device| Some(device.id.as_str()) != current)
+    }
+}
+
+/// Captura del audio de una aplicación (PipeWire) conectada a una entrada del
+/// mezclador. La captura se reabre sola si el flujo desaparece (ver
+/// `platform::app_audio`); soltar el handle la detiene.
+pub struct AppAudio {
+    _capture: Option<platform::app_audio::AppAudioCapture>,
+}
+
+impl AppAudio {
+    pub fn start(app: &str, stream: &str, preferred_serial: Option<u32>, input: Arc<AudioInput>) -> Self {
+        let capture = platform::app_audio::AppAudioCapture::start(app, stream, preferred_serial, move |samples, channels, rate| {
+            if channels == 0 || samples.is_empty() {
+                return;
+            }
+            if rate == SAMPLE_RATE {
+                input.push_interleaved(samples, channels, None);
+            } else {
+                let frames = samples.len() / channels;
+                input.push_resampled(frames, rate, None, |i| {
+                    if channels == 1 {
+                        [samples[i]; 2]
+                    } else {
+                        [samples[i * channels], samples[i * channels + 1]]
+                    }
+                });
+            }
+        })
+        .map_err(|error| log::warn!("No se pudo capturar el audio de la aplicación «{app}»: {error}"))
+        .ok();
+        Self { _capture: capture }
     }
 }

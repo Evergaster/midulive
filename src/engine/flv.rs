@@ -353,6 +353,11 @@ pub fn video_frame_track(
 /// AudioSpecificConfig para AAC-LC 48 kHz estéreo.
 pub const AAC_LC_48K_STEREO_ASC: [u8; 2] = [0x11, 0x90];
 
+/// Marca (en `MediaPacket::track`) de las pistas separadas que solo van a la
+/// grabación multipista: `STEM_TRACK_BASE + i` es la pista separada `i` (en el
+/// orden que fija `Mixer::start_stems`). Los destinos RTMP no las reciben nunca.
+pub const STEM_TRACK_BASE: u8 = 16;
+
 const AAC_LC_44K_STEREO_ASC: [u8; 2] = [0x12, 0x10];
 
 pub fn audio_sequence_header() -> MediaPacket {

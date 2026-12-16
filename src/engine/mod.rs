@@ -55,14 +55,25 @@ pub(super) fn frame_timings_enabled() -> bool {
     std::env::var_os("MIDULIVE_FRAME_TIMINGS").is_some_and(|v| v == "1")
 }
 
-/// Arranca la captura de vídeo para `key`. La sesión se detiene al soltar el valor devuelto.
-/// `control` sólo se usa con vídeos: su audio y si se repite. `consuming` indica
-/// si alguien usa los frames (las páginas web no se capturan si no).
+/// Control en vivo de una captura que aporta audio a la mezcla: el vídeo
+/// (bucle y silencio) o el audio de una aplicación. Se guarda con la captura
+/// para ajustar volumen y silencio sin reiniciarla.
+#[derive(Clone)]
+pub enum CaptureControl {
+    Video(Arc<media::VideoControl>),
+    #[cfg(target_os = "linux")]
+    ApplicationAudio(Arc<AudioInput>),
+}
+
+/// Arranca la captura de vídeo o de audio de aplicación para `key`. La sesión
+/// se detiene al soltar el valor devuelto. `control` es el control en vivo de
+/// las capturas que aportan audio; `consuming` indica si alguien usa los frames
+/// (las páginas web no se capturan si no).
 pub fn start_capture(
     key: &CaptureKey,
     slot: Arc<FrameSlot>,
     video: &VideoSettings,
-    control: Option<Arc<media::VideoControl>>,
+    control: Option<CaptureControl>,
     consuming: &Arc<AtomicBool>,
 ) -> CaptureSessionHandle {
     use devices::{AvCapture, ScreenCapture, ScreenTarget};
@@ -79,9 +90,21 @@ pub fn start_capture(
             Arc::new(AvCapture::camera(device, slot, (video.height.min(video.width), video.fps), consuming.clone()))
         }
         CaptureKey::Video(path) => {
-            Arc::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone(), video.fps))
+            let control = match control {
+                Some(CaptureControl::Video(control)) => control,
+                _ => Arc::default(),
+            };
+            Arc::new(media::VideoPlayer::start(path, slot, control, consuming.clone(), video.fps))
         }
         CaptureKey::Browser(source) => Arc::new(browser::BrowserCapture::start(source, slot, consuming.clone())),
+        #[cfg(target_os = "linux")]
+        CaptureKey::ApplicationAudio { app, stream, serial } => {
+            let input = match control {
+                Some(CaptureControl::ApplicationAudio(input)) => input,
+                _ => Arc::new(AudioInput::default()),
+            };
+            Arc::new(devices::AppAudio::start(app, stream, *serial, input))
+        }
     }
 }
 

@@ -45,6 +45,10 @@ pub enum CaptureKey {
     Video(String),
     /// Página web: las fuentes con la misma URL, tamaño, fps y CSS comparten página.
     Browser(BrowserSource),
+    /// Audio de una aplicación (Linux/PipeWire). Las fuentes que eligen el
+    /// mismo flujo comparten captura.
+    #[cfg(target_os = "linux")]
+    ApplicationAudio { app: String, stream: String, serial: Option<u32> },
 }
 
 impl CaptureKey {
@@ -57,6 +61,12 @@ impl CaptureKey {
             SourceKind::Camera { device_id } => Some(CaptureKey::Camera(device_id.clone())),
             SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
             SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
+            #[cfg(target_os = "linux")]
+            SourceKind::ApplicationAudio(audio) if audio.is_selected() => Some(CaptureKey::ApplicationAudio {
+                app: audio.app.trim().to_string(),
+                stream: audio.stream.trim().to_string(),
+                serial: audio.serial,
+            }),
             _ => None,
         }
     }
@@ -184,6 +194,20 @@ mod tests {
         // Sin UUID sólo vale su id.
         assert_eq!(DisplayRef::of(2, None).resolve([1, 9], uuid_of), None);
         assert_eq!(DisplayRef::of(3, Some("")).resolve([1, 3], uuid_of), Some(3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn application_audio_sources_only_need_capture_once_an_application_is_chosen() {
+        use crate::config::ApplicationAudio;
+        let kind = |app: &str| {
+            SourceKind::ApplicationAudio(ApplicationAudio { app: app.into(), stream: String::new(), ..Default::default() })
+        };
+        assert!(CaptureKey::for_source(&kind("")).is_none());
+        assert!(matches!(
+            CaptureKey::for_source(&kind("zen")),
+            Some(CaptureKey::ApplicationAudio { app, .. }) if app == "zen"
+        ));
     }
 
     #[test]

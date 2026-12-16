@@ -35,6 +35,7 @@ use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{
     ResizablePanel, ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, resize_handle,
 };
@@ -174,6 +175,11 @@ pub struct MainView {
     pub(super) enumerating_devices: bool,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
+    app_slider: Entity<SliderState>,
+    /// Un deslizador de volumen por cada fuente «Audio de aplicación» (id →
+    /// estado + suscripción). Se muestran en el desplegable del canal «Audio
+    /// de las aplicaciones» del mezclador.
+    pub(super) app_audio_sliders: HashMap<u64, (Entity<SliderState>, Subscription)>,
     history: History,
     /// Pantallas conectadas en la última comprobación (`sync_displays`).
     displays_seen: Vec<u32>,
@@ -231,6 +237,16 @@ pub struct Viewers {
 }
 
 
+/// Una fuente «Audio de aplicación» tal como la muestra el desplegable del
+/// mezclador: nombre visible, volumen (0–1.5) y si está silenciada.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ApplicationAudioMix {
+    pub id: u64,
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
     Scenes,
@@ -243,6 +259,8 @@ impl MainView {
             cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.mic_volume));
         let system_slider =
             cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.system_volume));
+        let app_slider =
+            cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.app_volume));
         let subs = vec![
             cx.subscribe(&mic_slider, |this: &mut Self, _, ev: &SliderEvent, cx| match ev {
                 SliderEvent::Change(v) => {
@@ -261,6 +279,16 @@ impl MainView {
                 }
                 SliderEvent::Release(v) => {
                     this.config.audio.system_volume = v.start();
+                    this.audio_changed(cx);
+                }
+            }),
+            cx.subscribe(&app_slider, |this: &mut Self, _, ev: &SliderEvent, cx| match ev {
+                SliderEvent::Change(v) => {
+                    this.config.audio.app_volume = v.start();
+                    this.audio_volume_dragging(cx);
+                }
+                SliderEvent::Release(v) => {
+                    this.config.audio.app_volume = v.start();
                     this.audio_changed(cx);
                 }
             }),
@@ -313,6 +341,8 @@ impl MainView {
             enumerating_devices: false,
             mic_slider,
             system_slider,
+            app_slider,
+            app_audio_sliders: HashMap::new(),
             history,
             displays_seen: Vec::new(),
             clipboard: None,
@@ -339,6 +369,7 @@ impl MainView {
         };
         this.engine.set_preview_canvases(this.shown_canvases());
         this.apply_mouse_buttons(cx);
+        this.sync_app_audio_sliders(cx);
         this
     }
 
@@ -658,6 +689,7 @@ impl MainView {
     /// Tras modificar la escena activa: actualiza el motor, lo apunta en el
     /// historial de deshacer y marca para guardar.
     pub fn scene_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_app_audio_sliders(cx);
         self.note_scene_switch();
         self.countdowns_on_shown();
         self.history.record(&self.config.scenes, self.config.active_scene, true);
@@ -799,6 +831,97 @@ impl MainView {
         self.target = EditTarget::Sources;
         self.selected = Some(id);
         cx.notify();
+    }
+
+    /// Fuentes «Audio de aplicación» activas de la escena (las que no están
+    /// ocultas y tienen una app elegida). Alimentan el desplegable del canal
+    /// «Audio de las aplicaciones» del mezclador.
+    pub(super) fn application_audio_sources(&self) -> Vec<ApplicationAudioMix> {
+        self.config
+            .active_scene()
+            .sources
+            .iter()
+            .filter(|source| source.visible)
+            .filter_map(|source| {
+                let SourceKind::ApplicationAudio(audio) = &source.kind else { return None };
+                if !audio.is_selected() {
+                    return None;
+                }
+                let name = if source.name.trim().is_empty() { audio.label() } else { source.name.trim().to_string() };
+                Some(ApplicationAudioMix { id: source.id, name, volume: audio.volume, muted: audio.muted })
+            })
+            .collect()
+    }
+
+    /// Crea (si falta) un deslizador de volumen para cada fuente «Audio de
+    /// aplicación» de la configuración y lo mantiene suscrito a su volumen.
+    fn sync_app_audio_sliders(&mut self, cx: &mut Context<Self>) {
+        let sources: Vec<(u64, f32)> = self
+            .config
+            .scenes
+            .iter()
+            .flat_map(|scene| scene.sources.iter())
+            .filter_map(|source| match &source.kind {
+                SourceKind::ApplicationAudio(audio) => Some((source.id, audio.volume)),
+                _ => None,
+            })
+            .collect();
+        for (id, volume) in sources {
+            if self.app_audio_sliders.contains_key(&id) {
+                continue;
+            }
+            let slider = cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(volume));
+            let sub = cx.subscribe(&slider, move |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let (value, commit) = match ev {
+                    SliderEvent::Change(v) => (v.start(), false),
+                    SliderEvent::Release(v) => (v.start(), true),
+                };
+                this.set_application_audio_volume(id, value, cx);
+                if commit {
+                    this.history.record(&this.config.scenes, this.config.active_scene, true);
+                }
+            });
+            self.app_audio_sliders.insert(id, (slider, sub));
+        }
+    }
+
+    /// Silencia o vuelve a activar una fuente «Audio de aplicación» concreta,
+    /// sin tocar el resto ni el silencio general del bus.
+    pub fn set_application_audio_muted(&mut self, id: u64, muted: bool, cx: &mut Context<Self>) {
+        let changed = self.edit_source(id, |source| {
+            if let SourceKind::ApplicationAudio(audio) = &mut source.kind
+                && audio.muted != muted
+            {
+                audio.muted = muted;
+                true
+            } else {
+                false
+            }
+        });
+        if changed == Some(true) {
+            self.scene_changed(cx);
+        }
+    }
+
+    /// Cambia el volumen de una sola fuente «Audio de aplicación» (mismo
+    /// rango 0–1.5 que el resto de canales), sin tocar las demás.
+    pub fn set_application_audio_volume(&mut self, id: u64, volume: f32, cx: &mut Context<Self>) {
+        let volume = volume.clamp(0.0, 1.5);
+        let mut changed = false;
+        if let Some(source) = self.config.active_scene_mut().sources.iter_mut().find(|s| s.id == id)
+            && let SourceKind::ApplicationAudio(audio) = &mut source.kind
+            && (audio.volume - volume).abs() > 0.0005
+        {
+            audio.volume = volume;
+            changed = true;
+        }
+        if changed {
+            self.engine.set_scenes(&self.config.scenes);
+            self.engine.set_scene(self.config.active_scene());
+            self.dirty = true;
+            self.audio_signal.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
     }
 
     pub fn audio_changed(&mut self, cx: &mut Context<Self>) {
@@ -1151,11 +1274,12 @@ impl MainView {
     fn nudge(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
         let moved = self.edit_source(id, |source| {
-            if !source.locked {
-                source.x += dx;
-                source.y += dy;
+            if !source.kind.is_visual() || source.locked {
+                return false;
             }
-            !source.locked
+            source.x += dx;
+            source.y += dy;
+            true
         });
         if moved == Some(true) {
             self.scene_changed(cx);
@@ -1290,7 +1414,7 @@ impl MainView {
     fn preview_mouse_down(&mut self, pos: (f32, f32), handle_radius: f32, crop_modifier: bool, cx: &mut Context<Self>) {
         self.target = EditTarget::Sources;
         // 1) Tiradores de la fuente seleccionada.
-        if let Some(source) = self.selected.and_then(|id| self.source(id)).filter(|s| !s.locked && s.visible) {
+        if let Some(source) = self.selected.and_then(|id| self.source(id)).filter(|s| s.kind.is_visual() && !s.locked && s.visible) {
             let hit = handles(source.rect()).into_iter().find(|((hx, hy), _)| {
                 (pos.0 - hx).abs() <= handle_radius && (pos.1 - hy).abs() <= handle_radius
             });
@@ -1315,6 +1439,9 @@ impl MainView {
         // 2) Fuente bajo el cursor, de delante hacia atrás.
         let canvas = self.editing_canvas();
         let hit = self.config.active_scene().sources.iter().rev().find_map(|source| {
+            if !source.kind.is_visual() {
+                return None;
+            }
             let l = source.layout(canvas);
             (l.visible && pos.0 >= l.x && pos.0 <= l.x + l.w && pos.1 >= l.y && pos.1 <= l.y + l.h)
                 .then_some((source.id, source.locked, (l.x, l.y, l.w, l.h), l.crop))
@@ -1821,7 +1948,7 @@ impl Shell {
 
     /// Dónde se pintan las barras de los vúmetros.
     #[cfg(test)]
-    pub fn meter_slots(&self) -> [Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6] {
+    pub fn meter_slots(&self) -> [Option<(Bounds<Pixels>, Bounds<Pixels>)>; 8] {
         *self.meter_slots.borrow()
     }
 
@@ -1936,9 +2063,15 @@ impl Render for Shell {
                         if !audio.system_enabled {
                             db[2..4].fill(meters::FLOOR_DB);
                         }
+                        // El canal de aplicaciones sólo existe con PipeWire (Linux).
+                        let app_available = cfg!(target_os = "linux");
+                        if !app_available {
+                            db[4..6].fill(meters::FLOOR_DB);
+                        }
                         let active = [
                             audio.mic_enabled && !audio.mic_muted,
                             audio.system_enabled && !audio.system_muted,
+                            app_available && !audio.app_muted,
                             true,
                         ];
                         let gray = cx.theme().border;
@@ -2546,10 +2679,13 @@ impl Render for PreviewView {
         let editing = m.editing_canvas();
         let canvas_size = m.config.canvas_size(editing);
         let canvases = m.shown_canvas_sizes();
-        let selection = m.selected.and_then(|id| m.config.active_scene().sources.iter().find(|s| s.id == id)).map(|source| {
-            let layout = source.layout(editing);
-            ((layout.x, layout.y, layout.w, layout.h), layout.crop, source.locked)
-        });
+        let selection = m
+            .selected
+            .and_then(|id| m.config.active_scene().sources.iter().find(|s| s.id == id && s.kind.is_visual()))
+            .map(|source| {
+                let layout = source.layout(editing);
+                ((layout.x, layout.y, layout.w, layout.h), layout.crop, source.locked)
+            });
         let empty = m.config.active_scene().sources.is_empty();
         self.engine.preview_seen();
         let frames: ArrayVec<(Canvas, crate::engine::sys::PixelBuffer), 2> =
@@ -2562,8 +2698,6 @@ impl Render for PreviewView {
         let engine = self.engine.clone();
         let bounds_cell = self.bounds.clone();
         let accent = palette::accent();
-        #[cfg(target_os = "linux")]
-        let eco_preview = m.config.video.eco_preview;
         div()
             .id("stage")
             .flex_1()
@@ -2614,22 +2748,62 @@ impl Render for PreviewView {
                                 bounds_cell.set(Some(bounds));
                                 let rects = canvas_rects(bounds, &canvases);
                                 let scale = window.scale_factor();
+                                // Ajusta el rect al píxel físico exacto: pintar una imagen
+                                // de tamaño N en un rect con origen/tamaño fraccionarios
+                                // obliga al filtro bilineal a remuestrear todo el cuadro.
+                                let snap = |rect: Bounds<Pixels>| -> Bounds<Pixels> {
+                                    let f = |v: Pixels| f32::from(v) * scale;
+                                    let x0 = f(rect.origin.x).round();
+                                    let y0 = f(rect.origin.y).round();
+                                    let x1 = (f(rect.origin.x) + f(rect.size.width)).round();
+                                    let y1 = (f(rect.origin.y) + f(rect.size.height)).round();
+                                    Bounds {
+                                        origin: point(px(x0 / scale), px(y0 / scale)),
+                                        size: size(px((x1 - x0) / scale), px((y1 - y0) / scale)),
+                                    }
+                                };
+                                let rects: CanvasRects = rects.into_iter().map(|(c, r)| (c, snap(r))).collect();
                                 for ((canvas, rect), (_, size)) in rects.iter().zip(&canvases) {
-                                    let pw = ((f32::from(rect.size.width) * scale) as u32).min(size.0);
-                                    let ph = ((f32::from(rect.size.height) * scale) as u32).min(size.1);
-                                    #[cfg(target_os = "linux")]
-                                    let (pw, ph) = if eco_preview {
-                                        let (max_w, max_h) = if size.0 >= size.1 { (960., 540.) } else { (540., 960.) };
-                                        let scale = (max_w / pw.max(1) as f32).min(max_h / ph.max(1) as f32).min(1.);
-                                        ((pw as f32 * scale).round() as u32, (ph as f32 * scale).round() as u32)
-                                    } else {
-                                        (pw, ph)
-                                    };
+                                    let pw = ((f32::from(rect.size.width) * scale).round() as u32).min(size.0);
+                                    let ph = ((f32::from(rect.size.height) * scale).round() as u32).min(size.1);
                                     engine.set_preview_size(*canvas, pw, ph);
+                                }
+                                #[cfg(target_os = "linux")]
+                                if std::env::var_os("MIDULIVE_DEBUG_PREVIEW").is_some() {
+                                    use std::sync::{Mutex, OnceLock};
+                                    static LAST: OnceLock<Mutex<String>> = OnceLock::new();
+                                    let line: String = format!("scale={scale} rects={rects:?}");
+                                    let m = LAST.get_or_init(|| Mutex::new(String::new()));
+                                    let mut g = m.lock().unwrap();
+                                    if *g != line {
+                                        log::info!("preview {line}");
+                                        *g = line;
+                                    }
                                 }
                                 rects
                             },
                             move |_, rects, window, cx| {
+                                #[cfg(target_os = "linux")]
+                                if let Ok(path) = std::env::var("MIDULIVE_DUMP_PREVIEW") {
+                                    use std::sync::atomic::{AtomicU64, Ordering};
+                                    use std::sync::{Mutex, OnceLock};
+                                    static PAINTS: AtomicU64 = AtomicU64::new(0);
+                                    static DUMPED: OnceLock<Mutex<bool>> = OnceLock::new();
+                                    let n = PAINTS.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if n == 180 {
+                                        let m = DUMPED.get_or_init(|| Mutex::new(false));
+                                        let mut g = m.lock().unwrap();
+                                        if !*g {
+                                            if let Some((_, frame)) = frames.first() {
+                                                match ::platform::ci::write_png(frame, &path) {
+                                                    Ok(()) => log::info!("preview dump {path} ({}x{})", frame.width(), frame.height()),
+                                                    Err(e) => log::warn!("preview dump: {e}"),
+                                                }
+                                                *g = true;
+                                            }
+                                        }
+                                    }
+                                }
                                 #[cfg(target_os = "linux")]
                                 let mut cache = preview_images.borrow_mut();
                                 #[cfg(target_os = "linux")]
@@ -2756,7 +2930,7 @@ struct Dock {
     meter_slots: MeterSlots,
     /// Señal en el micrófono y en el audio del sistema, y si el micro llega
     /// saturado, al último repintado.
-    input_status: ([InputSignal; 2], bool),
+    input_status: ([InputSignal; 3], bool),
     /// ⌘ pulsado: las escenas muestran su atajo (⌘1…⌘9).
     scene_hints: bool,
     /// Botón de emisión: cuánto lleva pulsado (ver `Hold`).
@@ -2895,7 +3069,7 @@ impl Hold {
 /// modos). Así los vúmetros (~60 Hz) no reconstruyen el panel: GPUI repinta
 /// una vista cacheada si cambia cualquiera de sus descendientes, y entonces
 /// rehace también todas las que contiene.
-type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6]>>;
+type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 8]>>;
 
 /// Barra de estado: vista cacheada propia, que se repinta cada segundo (CPU,
 /// memoria, fps) sin reconstruir el resto de la ventana.
@@ -2986,7 +3160,7 @@ impl Dock {
             panels,
             meters,
             meter_slots,
-            input_status: ([InputSignal::NoData; 2], false),
+            input_status: ([InputSignal::NoData; 3], false),
             scene_hints: false,
             hold: Hold::Idle,
             hold_hint: false,
@@ -3327,6 +3501,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::ChatFeed(_) => AppIcon::MessagesSquare.icon(),
         SourceKind::Browser(_) => lucide("globe"),
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
+        SourceKind::ApplicationAudio(_) => AppIcon::Volume.icon(),
     }
 }
 
@@ -3402,10 +3577,17 @@ impl Dock {
                         weak.update(cx, |m, cx| dialogs::add_source(m, kind, window, cx)).ok();
                     })
                 };
-                menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
+                let menu = menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
-                    .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera))
-                    .separator()
+                    .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera));
+                // Audio de una aplicación: sólo donde se puede capturar (PipeWire en Linux).
+                #[cfg(target_os = "linux")]
+                let menu = menu.item(item(
+                    tr("Audio de aplicación", "Application audio"),
+                    AppIcon::Volume.icon(),
+                    dialogs::NewSource::ApplicationAudio,
+                ));
+                menu.separator()
                     .item(item(tr("Imagen", "Image"), AppIcon::Image.icon(), dialogs::NewSource::Image))
                     .item(item(tr("Vídeo", "Video"), AppIcon::Film.icon(), dialogs::NewSource::Video))
                     .item(item(tr("Texto", "Text"), AppIcon::Type.icon(), dialogs::NewSource::Text))
@@ -3509,25 +3691,33 @@ impl Dock {
                             .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.countdown_reset(id, cx))),
                     )
                 })
-                .child(
-                    Button::new(("source-lock", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(if source.locked { AppIcon::Lock.icon() } else { AppIcon::Unlock.icon() })
-                        .tooltip(if source.locked { tr("Desbloquear", "Unlock") } else { tr("Bloquear posición", "Lock position") })
-                        .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
-                            if let Some(s) = m.source_mut(id) {
-                                s.locked = !s.locked;
-                                m.scene_changed(cx);
-                            }
-                        })),
-                )
+                .when(source.kind.is_visual(), |el| {
+                    el.child(
+                        Button::new(("source-lock", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(if source.locked { AppIcon::Lock.icon() } else { AppIcon::Unlock.icon() })
+                            .tooltip(if source.locked { tr("Desbloquear", "Unlock") } else { tr("Bloquear posición", "Lock position") })
+                            .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
+                                if let Some(s) = m.source_mut(id) {
+                                    s.locked = !s.locked;
+                                    m.scene_changed(cx);
+                                }
+                            })),
+                    )
+                })
                 .child(
                     Button::new(("source-eye", ix))
                         .ghost()
                         .xsmall()
                         .icon(if visible { IconName::Eye } else { IconName::EyeOff })
-                        .tooltip(if visible { tr("Ocultar", "Hide") } else { tr("Mostrar", "Show") })
+                        .tooltip(if !source.kind.is_visual() {
+                            if visible { tr("Silenciar", "Mute") } else { tr("Activar sonido", "Enable audio") }
+                        } else if visible {
+                            tr("Ocultar", "Hide")
+                        } else {
+                            tr("Mostrar", "Show")
+                        })
                         .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
                             if m.edit_source(id, |s| s.visible = !s.visible).is_some() {
                                 m.scene_changed(cx);
@@ -3642,12 +3832,131 @@ impl Dock {
             })
     }
 
+    /// Desplegable del canal «Audio de las aplicaciones»: una fila por cada
+    /// fuente «Audio de aplicación» activa de la escena, con su título, su
+    /// altavoz (silencio individual) y su barra de volumen. Cada fila controla
+    /// solo su aplicación; el silencio/volumen general del bus queda aparte.
+    fn app_mixer_menu(&self, m: &MainView) -> impl IntoElement {
+        let sources = m.application_audio_sources();
+        let total = sources.len();
+        let muted = sources.iter().filter(|source| source.muted).count();
+        let label: SharedString = if total == 0 {
+            tr("Sin fuentes activas", "No active sources").into()
+        } else if muted == 0 {
+            trf!("{} apps · volumen", "{} apps · volume", total).into()
+        } else {
+            trf!("{} de {} silenciadas", "{} of {} muted", muted, total).into()
+        };
+        let weak = self.main.downgrade();
+        Popover::new("mixer-app-audio-popover")
+            .anchor(Anchor::TopLeft)
+            .offset(px(4.))
+            .trigger(
+                Button::new("mixer-app-mute")
+                    .ghost()
+                    .xsmall()
+                    .max_w_full()
+                    .icon(AppIcon::Volume.icon())
+                    .label(label)
+                    .dropdown_caret(true)
+                    .disabled(total == 0)
+                    .tooltip(tr(
+                        "Volumen y silencio de cada aplicación",
+                        "Volume and mute per application",
+                    )),
+            )
+            .content(move |_, window, cx| {
+                let muted_fg = cx.theme().muted_foreground;
+                let (sources, sliders) = weak
+                    .read_with(cx, |m, _| {
+                        let sliders: HashMap<u64, Entity<SliderState>> =
+                            m.app_audio_sliders.iter().map(|(id, (slider, _))| (*id, slider.clone())).collect();
+                        (m.application_audio_sources(), sliders)
+                    })
+                    .unwrap_or_default();
+                if sources.is_empty() {
+                    return div()
+                        .w(px(260.))
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(tr(
+                            "No hay fuentes «Audio de aplicación» activas en esta escena",
+                            "No active “Application audio” sources in this scene",
+                        ))
+                        .into_any_element();
+                }
+                let mut rows: Vec<Div> = Vec::new();
+                for source in sources {
+                    let Some(slider) = sliders.get(&source.id).cloned() else { continue };
+                    if (slider.read(cx).value().start() - source.volume).abs() > 0.001 {
+                        slider.update(cx, |state, cx| state.set_value(source.volume, window, cx));
+                    }
+                    let db = if source.volume <= 0.001 {
+                        "-∞ dB".to_string()
+                    } else {
+                        format!("{:+.1} dB", 20. * source.volume.log10())
+                    };
+                    let weak_mute = weak.clone();
+                    let id = source.id;
+                    let muted_now = source.muted;
+                    rows.push(
+                        v_flex()
+                            .gap_1()
+                            .w_full()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .child(source.name.clone()),
+                                    )
+                                    .child(div().text_xs().text_color(muted_fg).child(db)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new(SharedString::from(format!("mixer-app-mute-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if muted_now { AppIcon::VolumeOff.icon() } else { AppIcon::Volume.icon() })
+                                            .tooltip(if muted_now {
+                                                tr("Activar esta aplicación", "Unmute this application")
+                                            } else {
+                                                tr("Silenciar esta aplicación", "Mute this application")
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                weak_mute
+                                                    .update(cx, |m, cx| m.set_application_audio_muted(id, !muted_now, cx))
+                                                    .ok();
+                                            }),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(Slider::new(&slider))),
+                            ),
+                    );
+                }
+                v_flex()
+                    .w(px(280.))
+                    .gap_3()
+                    .debug_selector(|| "mixer-app-audio-panel".into())
+                    .children(rows)
+                    .into_any_element()
+            })
+    }
+
     fn mixer_panel(&self, m: &MainView, cx: &App) -> Div {
         let main = &self.main;
         let theme = cx.theme();
         let audio = &m.config.audio;
         let meters = self.meters.read(cx);
-        let [mic_signal, system_signal] = meters.input_signals();
+        let [mic_signal, system_signal, app_signal] = meters.input_signals();
         #[cfg(target_os = "linux")]
         let output = m.playback.default.as_ref().filter(|device| device.id.starts_with("pulseaudio:")).map_or_else(
             || tr("Salida predeterminada", "Default output").into(),
@@ -3788,6 +4097,28 @@ impl Dock {
                 |m| m.config.audio.system_enabled = true,
             ))
             .child(div().h(px(1.)).mx_3().bg(theme.border))
+            .when(cfg!(target_os = "linux"), |el| {
+                el.child(channel(
+                    "mute-app",
+                    tr("Audio de las aplicaciones", "Application audio"),
+                    h_flex()
+                        .min_w_0()
+                        .debug_selector(|| "mixer-app-mute".into())
+                        .child(self.app_mixer_menu(m))
+                        .into_any_element(),
+                    true,
+                    audio.app_muted,
+                    audio.app_volume,
+                    app_signal,
+                    false,
+                    4,
+                    &m.app_slider,
+                    (AppIcon::Volume.icon(), AppIcon::VolumeOff.icon()),
+                    |m| m.config.audio.app_muted = !m.config.audio.app_muted,
+                    |_| {},
+                ))
+                .child(div().h(px(1.)).mx_3().bg(theme.border))
+            })
             .child(
                 v_flex()
                     .gap_1p5()
@@ -3799,7 +4130,7 @@ impl Dock {
                             "Audio combinado que se envía a la emisión y la grabación.",
                             "Combined audio sent to the stream and recording.",
                         )).build(window, cx)))
-                    .child(self.meter(4, true, cx)),
+                    .child(self.meter(6, true, cx)),
             );
         panel("Mezclador de audio", "Audio mixer", div(), body, cx)
     }
@@ -4387,8 +4718,14 @@ impl Render for Dock {
 
 /// Pinta el nivel de cada vúmetro sobre su pista (ver `MeterSlots`), igual que
 /// lo haría el panel: la escala de color hasta el nivel si el canal está
-/// activo y una barra gris si no. `active`: micro, sistema y máster.
-fn paint_meter_levels(window: &mut Window, slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6], db: [f32; 6], active: [bool; 3], gray: Hsla) {
+/// activo y una barra gris si no. `active`: micro, sistema, aplicación y máster.
+fn paint_meter_levels(
+    window: &mut Window,
+    slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 8],
+    db: [f32; 8],
+    active: [bool; 4],
+    gray: Hsla,
+) {
     // `rounded_full`: radio de la mitad del lado menor.
     let quad = |bounds: Bounds<Pixels>, background: Background, left: bool, right: bool| {
         let r = bounds.size.width.min(bounds.size.height) / 2.;

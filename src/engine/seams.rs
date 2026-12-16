@@ -211,6 +211,17 @@ impl CaptureSession for super::devices::AvCapture {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl CaptureSession for super::devices::AppAudio {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn needs_restart(&self, _follow_default: bool) -> bool {
+        false
+    }
+}
+
 impl CaptureSession for super::media::VideoPlayer {
     fn as_any(&self) -> &dyn Any {
         self

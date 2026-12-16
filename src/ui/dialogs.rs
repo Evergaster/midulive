@@ -3,9 +3,9 @@
 use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
-    BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
-    TwitchAlertStyle, now_ms,
+    BROWSER_FPS, ApplicationAudio, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms,
+    ChatPreset, Countdown, CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask,
+    Platform, SourceKind, TwitchAlertStyle, now_ms,
 };
 use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
@@ -41,6 +41,7 @@ pub enum NewSource {
     Chat,
     Browser,
     TwitchAlerts,
+    ApplicationAudio,
 }
 
 /// Una opción del selector: título, detalle y la fuente que crearía.
@@ -76,6 +77,11 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         NewSource::TwitchAlerts => {
             let kind = SourceKind::TwitchAlerts(TwitchAlertStyle::default());
             let id = m.add_source(tr("Alertas de Twitch", "Twitch alerts").into(), kind, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::ApplicationAudio => {
+            let kind = SourceKind::ApplicationAudio(ApplicationAudio::default());
+            let id = m.add_source(tr("Audio de aplicación", "Application audio").into(), kind, cx);
             edit_source(m, id, window, cx);
         }
         // Se ve al elegir un mensaje en el panel de chat.
@@ -390,6 +396,10 @@ struct SourceEditor {
     cameras_task: Option<Task<()>>,
     chat: Option<ChatFields>,
     alerts: Option<AlertFields>,
+    /// Flujos de audio de aplicaciones que están sonando (fuente «Audio de aplicación»).
+    apps: Option<Rc<[::platform::app_audio::AppAudioStream]>>,
+    apps_task: Option<Task<()>>,
+    app_volume: Option<Entity<SliderState>>,
     /// Repinta el editor mientras está abierto para que el tiempo restante avance.
     _ticker: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -671,6 +681,21 @@ impl SourceEditor {
         subs.push(cx.subscribe_in(&opacity, window, |this: &mut Self, _, _: &SliderEvent, window, cx| {
             this.apply(window, cx)
         }));
+        let app_volume = match &source.kind {
+            SourceKind::ApplicationAudio(audio) => Some(audio.volume),
+            _ => None,
+        }
+        .map(|volume| {
+            let slider = cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(volume));
+            subs.push(cx.subscribe(&slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let value = match ev {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+                };
+                this.update_app_audio(|audio| audio.volume = value, cx);
+            }));
+            slider
+        });
+        let apps_task = matches!(source.kind, SourceKind::ApplicationAudio(_)).then(|| Self::load_apps(cx));
         let ticker = countdown.is_some().then(|| {
             cx.spawn(async move |this, cx| {
                 loop {
@@ -726,6 +751,9 @@ impl SourceEditor {
             cameras_task: matches!(source.kind, SourceKind::Camera { .. }).then(|| Self::load_cameras(cx)),
             chat,
             alerts,
+            apps: None,
+            apps_task,
+            app_volume,
             _ticker: ticker,
             _subs: subs,
         }
@@ -948,6 +976,186 @@ impl SourceEditor {
             })
             .ok();
         cx.notify();
+    }
+
+    /// Carga fuera del hilo de UI los flujos de audio de aplicaciones que suenan.
+    fn load_apps(cx: &mut Context<Self>) -> Task<()> {
+        let load = cx.background_spawn(async { ::platform::app_audio::list_streams() });
+        cx.spawn(async move |this, cx| {
+            let streams = load.await;
+            this.update(cx, |this, cx| {
+                this.apps = Some(streams.into());
+                cx.notify();
+            })
+            .ok();
+        })
+    }
+
+    /// Cambios de la fuente «Audio de aplicación» que no pasan por un campo de texto.
+    fn update_app_audio(&mut self, edit: impl FnOnce(&mut ApplicationAudio), cx: &mut Context<Self>) {
+        let id = self.source_id;
+        self.main
+            .update(cx, |m, cx| {
+                if let Some(SourceKind::ApplicationAudio(audio)) = m.source_mut(id).map(|s| &mut s.kind) {
+                    edit(audio);
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// Elige el flujo de una aplicación; si el nombre de la fuente seguía siendo
+    /// el genérico, pasa a llamarse como la aplicación elegida.
+    fn set_app(
+        &mut self,
+        app_name: &str,
+        stream_name: &str,
+        serial: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.source_id;
+        let default_name = tr("Audio de aplicación", "Application audio");
+        let mut renamed: Option<String> = None;
+        self.main
+            .update(cx, |m, cx| {
+                let mut changed = false;
+                if let Some(source) = m.source_mut(id) {
+                    if let SourceKind::ApplicationAudio(audio) = &mut source.kind {
+                        audio.app = app_name.to_string();
+                        audio.stream = stream_name.to_string();
+                        audio.serial = serial;
+                        if (source.name.trim().is_empty() || source.name == default_name) && audio.is_selected() {
+                            let label = audio.label();
+                            source.name = label.clone();
+                            renamed = Some(label);
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        if let Some(name) = renamed {
+            self.name.update(cx, |state, cx| state.set_value(name, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Selector de la aplicación, volumen y silencio de la fuente «Audio de aplicación».
+    fn app_rows(&self, audio: &ApplicationAudio, cx: &Context<Self>) -> Vec<Div> {
+        let app: &App = cx;
+        let muted = app.theme().muted_foreground;
+        let streams = self.apps.as_deref().unwrap_or_default();
+        let label: String = if self.apps.is_none() {
+            tr("Buscando aplicaciones…", "Looking for applications…").to_string()
+        } else if !audio.is_selected() {
+            tr("Elegir aplicación", "Choose application").to_string()
+        } else {
+            let live = streams
+                .iter()
+                .find(|s| s.app == audio.app && !audio.stream.trim().is_empty() && s.stream == audio.stream)
+                .or_else(|| streams.iter().find(|s| s.app == audio.app));
+            match live {
+                Some(stream) => stream.label(),
+                None => format!("{} ({})", audio.label(), tr("sin sonido", "not playing")),
+            }
+        };
+        let streams_for_menu = self.apps.clone();
+        let (current_app, current_stream) = (audio.app.clone(), audio.stream.clone());
+        let editor = cx.entity().downgrade();
+        let picker = Button::new("app-audio-picker")
+            .outline()
+            .small()
+            .label(label)
+            .dropdown_caret(true)
+            .disabled(self.apps.is_none())
+            .dropdown_menu(move |mut menu, _, _| {
+                let streams = streams_for_menu.as_deref().unwrap_or_default();
+                for stream in streams {
+                    let editor = editor.clone();
+                    let (app_name, stream_name, serial) = (stream.app.clone(), stream.stream.clone(), stream.serial);
+                    let checked = current_app == app_name && current_stream == stream_name;
+                    menu = menu.item(PopupMenuItem::new(stream.label()).checked(checked).on_click(
+                        move |_, window, cx| {
+                            editor
+                                .update(cx, |this, cx| this.set_app(&app_name, &stream_name, Some(serial), window, cx))
+                                .ok();
+                        },
+                    ));
+                }
+                let editor = editor.clone();
+                menu.separator().item(PopupMenuItem::new(tr("Actualizar aplicaciones", "Refresh applications")).on_click(
+                    move |_, _, cx| {
+                        editor
+                            .update(cx, |this, cx| {
+                                this.apps = None;
+                                this.apps_task = Some(Self::load_apps(cx));
+                                cx.notify();
+                            })
+                            .ok();
+                    },
+                ))
+            });
+        let listening = self.apps.as_deref().is_some_and(|streams| streams.iter().any(|s| s.app == audio.app));
+        let mut rows = vec![row(
+            tr("Aplicación", "Application"),
+            v_flex()
+                .gap_1()
+                .child(h_flex().debug_selector(|| "app-audio-picker".into()).child(picker))
+                .when(self.apps.is_none(), |el| {
+                    el.child(div().text_xs().text_color(muted).child(tr(
+                        "Buscando aplicaciones que estén sonando…",
+                        "Looking for applications playing audio…",
+                    )))
+                })
+                .when(self.apps.is_some() && streams.is_empty(), |el| {
+                    el.child(div().text_xs().text_color(muted).child(tr(
+                        "No hay aplicaciones reproduciendo audio ahora mismo. Pon algo a sonar y pulsa «Actualizar aplicaciones».",
+                        "No application is playing audio right now. Play something and click “Refresh applications”.",
+                    )))
+                })
+                .when(audio.is_selected() && self.apps.is_some() && !listening, |el| {
+                    el.child(div().text_xs().text_color(muted).child(tr(
+                        "Esa aplicación no está sonando ahora; la fuente se activará cuando vuelva a sonar.",
+                        "That application is not playing right now; the source will start when it plays again.",
+                    )))
+                }),
+            app,
+        )];
+        if let Some(slider) = self.app_volume.as_ref() {
+            let db = if audio.volume <= 0.001 {
+                "-∞ dB".to_string()
+            } else {
+                format!("{:+.1} dB", 20. * audio.volume.log10())
+            };
+            rows.push(row(
+                tr("Volumen", "Volume"),
+                h_flex()
+                    .gap_3()
+                    .child(div().flex_1().child(Slider::new(slider)))
+                    .child(div().w(px(56.)).text_xs().child(db)),
+                app,
+            ));
+        }
+        rows.push(row(
+            tr("Silencio", "Mute"),
+            h_flex().gap_4().child(
+                Switch::new("app-audio-mute")
+                    .small()
+                    .label(tr("Silenciar esta aplicación", "Mute this application"))
+                    .checked(audio.muted)
+                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.update_app_audio(|audio| audio.muted = on, cx);
+                    })),
+            ),
+            app,
+        ));
+        rows
     }
 
     fn alert_rows(&self, style: &TwitchAlertStyle, cx: &Context<Self>) -> Vec<Div> {
@@ -1866,6 +2074,10 @@ impl Render for SourceEditor {
             Some(SourceKind::TwitchAlerts(style)) => self.alert_rows(style, cx),
             _ => Vec::new(),
         };
+        let app_rows = match kind {
+            Some(SourceKind::ApplicationAudio(audio)) => self.app_rows(audio, cx),
+            _ => Vec::new(),
+        };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
         let device_row = match kind {
             Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
@@ -1879,6 +2091,13 @@ impl Render for SourceEditor {
             _ => None,
         };
         let app: &App = cx;
+        // El audio de aplicación no tiene imagen: sólo nombre, aplicación y volumen.
+        if let Some(SourceKind::ApplicationAudio(_)) = kind {
+            return v_flex()
+                .gap_3()
+                .child(row(tr("Nombre", "Name"), Input::new(&self.name), app))
+                .children(app_rows);
+        }
         v_flex()
             .gap_3()
             .child(row(tr("Nombre", "Name"), Input::new(&self.name), app))
