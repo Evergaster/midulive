@@ -1353,6 +1353,7 @@ impl SettingsView {
                             "Sounds below this level are muted; above it, the gate opens and holds for 120 ms so speech is not cut off.",
                         )),
                         h_flex()
+                            .w(px(260.))
                             .gap_3()
                             .items_center()
                             .child(
