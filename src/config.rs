@@ -602,6 +602,12 @@ pub struct AudioSettings {
     /// Filtro de graves y compresor en el micrófono (evitan los golpes de aire
     /// y que la voz sature al acercarse o subir el tono).
     pub voice_processing: bool,
+    /// Eliminación de ruido RNNoise en el micrófono.
+    pub noise_suppression: bool,
+    /// Puerta de ruido: silencia el micrófono cuando no hablas.
+    pub noise_gate: bool,
+    /// Umbral de la puerta de ruido en dBFS (se abre al superarlo).
+    pub noise_gate_db: f32,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
@@ -620,6 +626,9 @@ impl Default for AudioSettings {
             mic_volume: 1.0,
             mic_muted: false,
             voice_processing: true,
+            noise_suppression: false,
+            noise_gate: false,
+            noise_gate_db: -40.0,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
@@ -1984,6 +1993,7 @@ impl Config {
             self.output.audio_bitrate_kbps = 160;
         }
         self.audio.mic_volume = finite_clamp(self.audio.mic_volume, 1.0, 0.0, 2.0);
+        self.audio.noise_gate_db = finite_clamp(self.audio.noise_gate_db, -40.0, -70.0, -20.0);
         self.audio.system_volume = finite_clamp(self.audio.system_volume, 1.0, 0.0, 2.0);
         self.ui.dock_height = if self.ui.dock_height.is_finite() && self.ui.dock_height > 0.0 {
             self.ui.dock_height.clamp(100.0, 2000.0)
@@ -2265,6 +2275,24 @@ mod tests {
         assert_eq!(account.live_page().as_deref(), Some("https://studio.youtube.com/channel/UCcanal/livestreaming"));
         account.channel_id.clear();
         assert_eq!(account.live_page(), None);
+    }
+
+    #[test]
+    fn mic_filter_settings_default_off_and_gate_threshold_is_clamped() {
+        let mut cfg = Config::default();
+        assert!(cfg.audio.voice_processing, "el paso alto + compresor sigue activo por defecto");
+        assert!(!cfg.audio.noise_suppression);
+        assert!(!cfg.audio.noise_gate);
+        assert_eq!(cfg.audio.noise_gate_db, -40.0);
+        cfg.audio.noise_gate_db = f32::NAN;
+        cfg.normalize();
+        assert_eq!(cfg.audio.noise_gate_db, -40.0);
+        cfg.audio.noise_gate_db = -5.0;
+        cfg.normalize();
+        assert_eq!(cfg.audio.noise_gate_db, -20.0);
+        cfg.audio.noise_gate_db = -100.0;
+        cfg.normalize();
+        assert_eq!(cfg.audio.noise_gate_db, -70.0);
     }
 
     #[test]

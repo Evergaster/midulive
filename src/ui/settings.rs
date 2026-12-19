@@ -14,6 +14,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
@@ -37,6 +38,8 @@ pub struct SettingsView {
     bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
     record_dir: Entity<InputState>,
+    /// Umbral de la puerta de ruido del micrófono (dBFS).
+    noise_gate_slider: Entity<SliderState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
@@ -269,6 +272,18 @@ impl SettingsView {
                 }
             }
         }));
+        let noise_gate_slider = cx.new(|_| {
+            SliderState::new().min(-70.).max(-20.).step(1.0).default_value(config.audio.noise_gate_db)
+        });
+        subs.push(cx.subscribe(&noise_gate_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+            let db = match ev {
+                SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+            };
+            this.main.update(cx, |m, cx| {
+                m.config.audio.noise_gate_db = db;
+                m.audio_changed(cx);
+            });
+        }));
         let saved = &config.youtube_client;
         let set_id: fn(&mut YouTubeClient, String) = |c, v| c.id = v;
         let set_secret: fn(&mut YouTubeClient, String) = |c, v| c.secret = v;
@@ -299,6 +314,7 @@ impl SettingsView {
             bitrate,
             vertical_bitrate,
             record_dir,
+            noise_gate_slider,
             youtube_client,
             english: crate::i18n::is_english(),
             _subs: subs,
@@ -1298,6 +1314,54 @@ impl SettingsView {
                                 m.audio_changed(cx);
                             }),
                         ),
+                        cx,
+                    ),
+                    row(
+                        tr("Eliminación de ruido", "Noise suppression"),
+                        Some(tr(
+                            "Filtro RNNoise en el micrófono: reduce el ruido de fondo constante (ventilador, zumbido, aire) \
+                             sin tocar la voz. Añade unos 10 ms de latencia al micrófono.",
+                            "RNNoise filter on the microphone: reduces steady background noise (fan, hum, room air) \
+                             without touching your voice. Adds about 10 ms of microphone latency.",
+                        )),
+                        Switch::new("noise-suppression").checked(audio.noise_suppression).disabled(!audio.mic_enabled).on_change(
+                            on(main, |m, on: &bool, _, cx| {
+                                m.config.audio.noise_suppression = *on;
+                                m.audio_changed(cx);
+                            }),
+                        ),
+                        cx,
+                    ),
+                    row(
+                        tr("Puerta de ruido", "Noise gate"),
+                        Some(tr(
+                            "Silencia el micrófono cuando el nivel baja del umbral: evita que se oiga el fondo entre frase y frase.",
+                            "Mutes the microphone when the level drops below the threshold: keeps background out between sentences.",
+                        )),
+                        Switch::new("noise-gate").checked(audio.noise_gate).disabled(!audio.mic_enabled).on_change(
+                            on(main, |m, on: &bool, _, cx| {
+                                m.config.audio.noise_gate = *on;
+                                m.audio_changed(cx);
+                            }),
+                        ),
+                        cx,
+                    ),
+                    row(
+                        tr("Umbral de la puerta", "Gate threshold"),
+                        Some(tr(
+                            "Los sonidos por debajo de este nivel se silencian; por encima, la puerta se abre y se retiene 120 ms para no cortar la voz.",
+                            "Sounds below this level are muted; above it, the gate opens and holds for 120 ms so speech is not cut off.",
+                        )),
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Slider::new(&self.noise_gate_slider).disabled(!audio.mic_enabled || !audio.noise_gate)),
+                            )
+                            .child(div().w(px(56.)).text_xs().child(format!("{:.0} dB", audio.noise_gate_db))),
                         cx,
                     ),
                 ],

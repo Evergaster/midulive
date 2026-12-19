@@ -2,7 +2,7 @@
 
 use super::flv::{self, MediaPacket};
 use super::seams::AudioEncoderHandle;
-use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
+use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, NoiseGate, NoiseSuppressor, VoiceChain};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -49,6 +49,12 @@ pub struct AudioInput {
     fix_one_sided: bool,
     /// Paso alto y compresor (ver `voice`), antes del volumen.
     voice_processing: AtomicBool,
+    /// Eliminación de ruido RNNoise en el micrófono (ver `voice`).
+    noise_suppression: AtomicBool,
+    /// Puerta de ruido del micrófono (ver `voice`).
+    noise_gate: AtomicBool,
+    /// Umbral de la puerta de ruido en dBFS.
+    noise_gate_db: AtomicU32,
     /// Micrófono: vigila si la señal ya llega recortada del dispositivo.
     detect_clips: bool,
     /// Marca de tiempo (ns) del último recorte en la entrada.
@@ -75,6 +81,10 @@ struct InputBuffer {
     voice: VoiceChain,
     /// Si el último bloque pasó por `voice` (al reactivarlo se parte de cero).
     voice_active: bool,
+    gate: NoiseGate,
+    gate_active: bool,
+    suppressor: NoiseSuppressor,
+    denoise_active: bool,
     clips: ClipDetector,
 }
 
@@ -186,6 +196,9 @@ impl Default for AudioInput {
             last_push_ns: AtomicU64::new(0),
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
+            noise_suppression: AtomicBool::new(false),
+            noise_gate: AtomicBool::new(false),
+            noise_gate_db: AtomicU32::new((-40.0f32).to_bits()),
             detect_clips: false,
             last_clip_ns: AtomicU64::new(0),
             clip_log: Mutex::new((0, 0)),
@@ -207,6 +220,18 @@ impl AudioInput {
     /// Paso alto y compresor de voz (ver `voice`).
     pub fn set_voice_processing(&self, on: bool) {
         self.voice_processing.store(on, Ordering::Relaxed);
+    }
+
+    /// Eliminación de ruido RNNoise (ver `voice`).
+    pub fn set_noise_suppression(&self, on: bool) {
+        self.noise_suppression.store(on, Ordering::Relaxed);
+    }
+
+    /// Puerta de ruido y su umbral en dBFS (ver `voice`).
+    pub fn set_noise_gate(&self, on: bool, threshold_db: f32) {
+        self.noise_gate.store(on, Ordering::Relaxed);
+        let threshold_db = if threshold_db.is_finite() { threshold_db.clamp(-70.0, -20.0) } else { -40.0 };
+        store_f32(&self.noise_gate_db, threshold_db);
     }
 
     /// La señal llegó recortada del dispositivo hace poco: hay que bajar la
@@ -231,23 +256,41 @@ impl AudioInput {
     }
 
     /// Antes del volumen: cuenta los recortes de la entrada y aplica la cadena
-    /// de voz a las `n` muestras que se van a mezclar.
+    /// de filtros del micrófono a las `n` muestras que se van a mezclar:
+    /// eliminación de ruido, puerta de ruido y paso alto + compresor.
     fn process_voice(&self, buf: &mut InputBuffer, n: usize) {
         let voice = self.voice_processing.load(Ordering::Relaxed);
+        let denoise = self.noise_suppression.load(Ordering::Relaxed);
+        let gate = self.noise_gate.load(Ordering::Relaxed);
+        let gate_db = load_f32(&self.noise_gate_db);
         if voice != buf.voice_active {
             buf.voice.reset();
             buf.voice_active = voice;
         }
-        if !voice && !self.detect_clips {
+        if denoise != buf.denoise_active {
+            buf.suppressor.reset();
+            buf.denoise_active = denoise;
+        }
+        if gate != buf.gate_active {
+            buf.gate.reset();
+            buf.gate_active = gate;
+        }
+        if !voice && !denoise && !gate && !self.detect_clips {
             return;
         }
-        let InputBuffer { samples, voice: chain, clips: detector, .. } = buf;
+        let InputBuffer { samples, voice: chain, gate: gate_filter, suppressor, clips: detector, .. } = buf;
         let (front, back) = samples.as_mut_slices();
         let in_front = n.min(front.len());
         let mut clips = 0;
         for part in [&mut front[..in_front], &mut back[..n - in_front]] {
             if self.detect_clips {
                 clips += detector.scan(part);
+            }
+            if denoise {
+                suppressor.process(part);
+            }
+            if gate {
+                gate_filter.process(part, gate_db);
             }
             if voice {
                 chain.process(part);
@@ -289,6 +332,8 @@ impl AudioInput {
         buf.fade_next = false;
         buf.one_sided = OneSided::default();
         buf.voice.reset();
+        buf.gate.reset();
+        buf.suppressor.reset();
         buf.clips.reset();
         self.last_push_ns.store(0, Ordering::Relaxed);
         for peak in &self.peak {
@@ -1344,6 +1389,40 @@ mod tests {
         mix.fill(0.0);
         input.mix_into(&mut mix, Instant::now());
         assert_eq!(mix[0], 0.0);
+    }
+
+    #[test]
+    fn mic_noise_gate_and_suppression_apply_before_the_mix_and_can_be_bypassed() {
+        let input = AudioInput::microphone();
+        input.set_voice_processing(false);
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        // Sin filtros, una señal constante pasa tal cual.
+        input.push_interleaved(&vec![0.2f32; BLOCK_FRAMES * 4], 1, None);
+        assert!(input.mix_into(&mut mix, Instant::now()));
+        assert!((mix[0] - 0.2).abs() < 1e-6);
+        // Puerta de ruido a −10 dB: una señal de −60 dBFS queda muda.
+        input.clear();
+        input.set_noise_gate(true, -10.0);
+        mix.fill(0.0);
+        input.push_interleaved(&vec![0.001f32; BLOCK_FRAMES * 4], 1, None);
+        assert!(input.mix_into(&mut mix, Instant::now()));
+        let (l, r) = input.take_peak();
+        assert!(l < 1e-6 && r < 1e-6, "la puerta tapa el fondo: {l} {r}");
+        // Al desactivarla vuelve a pasar la señal.
+        input.clear();
+        input.set_noise_gate(false, -10.0);
+        mix.fill(0.0);
+        input.push_interleaved(&vec![0.2f32; BLOCK_FRAMES * 4], 1, None);
+        input.mix_into(&mut mix, Instant::now());
+        let (l, _) = input.take_peak();
+        assert!((l - 0.2).abs() < 1e-6, "sin puerta pasa: {l}");
+        // Eliminación de ruido activa: el silencio sigue siendo silencio y nada es NaN.
+        input.clear();
+        input.set_noise_suppression(true);
+        mix.fill(0.0);
+        input.push_interleaved(&vec![0.0f32; BLOCK_FRAMES * 8], 1, None);
+        input.mix_into(&mut mix, Instant::now());
+        assert!(mix.iter().all(|x| x.is_finite() && x.abs() < 1e-6));
     }
 
     #[test]

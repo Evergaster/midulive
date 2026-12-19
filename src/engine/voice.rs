@@ -1,13 +1,15 @@
 //! Procesado de la voz y protección de la salida.
 //!
 //! - Micrófono: filtro paso alto (golpes de aire, retumbe y efecto de
-//!   proximidad) y compresor suave (subidas de voz), antes del volumen.
+//!   proximidad), eliminación de ruido RNNoise, puerta de ruido y compresor
+//!   suave (subidas de voz), antes del volumen.
 //! - Máster: limitador con anticipación, siempre activo; nada sale por encima
 //!   de −1 dBFS y la onda no se deforma como con un recorte.
 //! - Detección de saturación en la entrada: lo que ya llega recortado del micro
 //!   o de la interfaz no se puede reparar, sólo avisar.
 
 use super::audio::SAMPLE_RATE;
+use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 
 const CHANNELS: usize = 2;
@@ -140,6 +142,157 @@ impl Compressor {
         let gain = if self.reduction == 0.0 { self.makeup_gain } else { db_to_gain(self.makeup - self.reduction) };
         for x in frame {
             *x *= gain;
+        }
+    }
+}
+
+/// Puerta de ruido con histéresis, retención y ganancia suavizada.
+///
+/// Abre cuando el nivel supera el umbral y no cierra hasta que baja
+/// `GATE_HYSTERESIS_DB` por debajo, durante `GATE_HOLD_MS`. Así el ruido de
+/// fondo no deja escapar chasquidos entre sílabas y la voz no se corta.
+const GATE_ATTACK_MS: f32 = 2.0;
+const GATE_RELEASE_MS: f32 = 120.0;
+const GATE_HOLD_MS: f32 = 120.0;
+const GATE_HYSTERESIS_DB: f32 = 6.0;
+const GATE_HOLD_SAMPLES: usize = (SAMPLE_RATE as usize * GATE_HOLD_MS as usize) / 1000;
+
+#[derive(Clone, Copy)]
+pub struct NoiseGate {
+    open: bool,
+    hold: usize,
+    gain: f32,
+    detector: f32,
+    attack: f32,
+    release: f32,
+    detect_attack: f32,
+    detect_release: f32,
+}
+
+impl Default for NoiseGate {
+    fn default() -> Self {
+        Self {
+            open: false,
+            hold: 0,
+            gain: 0.0,
+            detector: 0.0,
+            attack: time_coef(GATE_ATTACK_MS),
+            release: time_coef(GATE_RELEASE_MS),
+            detect_attack: time_coef(5.0),
+            detect_release: time_coef(80.0),
+        }
+    }
+}
+
+impl NoiseGate {
+    pub fn reset(&mut self) {
+        self.open = false;
+        self.hold = 0;
+        self.gain = 0.0;
+        self.detector = 0.0;
+    }
+
+    /// `threshold_db` es el nivel (dBFS) a partir del cual se abre la puerta.
+    pub fn process(&mut self, frames: &mut [[f32; CHANNELS]], threshold_db: f32) {
+        let open_at = db_to_gain(threshold_db);
+        let close_at = db_to_gain(threshold_db - GATE_HYSTERESIS_DB);
+        for frame in frames {
+            let level = frame[0].abs().max(frame[1].abs());
+            let coef = if level > self.detector { self.detect_attack } else { self.detect_release };
+            self.detector = level + (self.detector - level) * coef;
+            if !self.open && self.detector >= open_at {
+                self.open = true;
+                self.hold = GATE_HOLD_SAMPLES;
+            } else if self.open {
+                if self.detector >= close_at {
+                    self.hold = GATE_HOLD_SAMPLES;
+                } else if self.hold > 0 {
+                    self.hold -= 1;
+                } else {
+                    self.open = false;
+                }
+            }
+            let target = if self.open { 1.0 } else { 0.0 };
+            let coef = if target > self.gain { self.attack } else { self.release };
+            self.gain = target + (self.gain - target) * coef;
+            if self.gain < 1e-5 && target == 0.0 {
+                self.gain = 0.0;
+            } else if self.gain > 0.9995 && target == 1.0 {
+                self.gain = 1.0;
+            }
+            for x in frame {
+                *x *= self.gain;
+            }
+        }
+    }
+}
+
+/// Eliminación de ruido RNNoise (48 kHz, tramas de 480 muestras por canal).
+///
+/// La entrada y la salida conservan el mismo número de muestras; la primera
+/// trama se retrasa 480 muestras (10 ms) con ceros para que la salida no
+/// cambie de longitud. Se crea al activar el filtro, no en cada bloque.
+struct DenoiseInner {
+    states: [Box<DenoiseState<'static>>; CHANNELS],
+    pending: VecDeque<[f32; CHANNELS]>,
+    ready: VecDeque<[f32; CHANNELS]>,
+}
+
+pub struct NoiseSuppressor {
+    inner: Option<DenoiseInner>,
+}
+
+impl Default for NoiseSuppressor {
+    fn default() -> Self {
+        Self { inner: None }
+    }
+}
+
+impl NoiseSuppressor {
+    pub fn reset(&mut self) {
+        self.inner = None;
+    }
+
+    /// Procesa `frames` en sitio; si está activo, la salida llega retardada
+    /// 10 ms (una trama) y el estado se conserva entre bloques.
+    pub fn process(&mut self, frames: &mut [[f32; CHANNELS]]) {
+        if frames.is_empty() {
+            return;
+        }
+        let inner = self.inner.get_or_insert_with(|| {
+            let mut ready = VecDeque::with_capacity(DenoiseState::FRAME_SIZE * 3);
+            ready.extend(std::iter::repeat_n([0.0; CHANNELS], DenoiseState::FRAME_SIZE));
+            DenoiseInner {
+                states: [DenoiseState::new(), DenoiseState::new()],
+                pending: VecDeque::with_capacity(DenoiseState::FRAME_SIZE * 2),
+                ready,
+            }
+        });
+        for frame in frames.iter_mut() {
+            inner.pending.push_back([if frame[0].is_finite() { frame[0] } else { 0.0 }, if frame[1].is_finite() { frame[1] } else { 0.0 }]);
+            if inner.pending.len() >= DenoiseState::FRAME_SIZE {
+                let mut chunk = [[0.0f32; CHANNELS]; DenoiseState::FRAME_SIZE];
+                for i in 0..DenoiseState::FRAME_SIZE {
+                    chunk[i] = inner.pending[i];
+                }
+                inner.pending.drain(..DenoiseState::FRAME_SIZE);
+                let mut input = [0.0f32; DenoiseState::FRAME_SIZE];
+                let mut output = [0.0f32; DenoiseState::FRAME_SIZE];
+                for ch in 0..CHANNELS {
+                    for i in 0..DenoiseState::FRAME_SIZE {
+                        input[i] = chunk[i][ch] * 32768.0;
+                    }
+                    inner.states[ch].process_frame(&mut output, &input);
+                    for i in 0..DenoiseState::FRAME_SIZE {
+                        let v = output[i];
+                        chunk[i][ch] = if v.is_finite() { v / 32768.0 } else { 0.0 };
+                    }
+                }
+                for f in chunk {
+                    inner.ready.push_back(f);
+                }
+            }
+            *frame = inner.ready.pop_front().unwrap_or([0.0; CHANNELS]);
         }
     }
 }
@@ -388,6 +541,46 @@ mod tests {
         let mut after = vec![[0.5, 0.5]; 2048];
         limiter.process(&mut after);
         assert!(bad.iter().chain(&after).flatten().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn noise_gate_mutes_quiet_room_and_opens_for_voice() {
+        // Ruido de fondo a −60 dBFS con umbral −40 dB: la puerta queda cerrada.
+        let mut gate = NoiseGate::default();
+        let mut quiet = sine(1000.0, 0.001, SAMPLE_RATE as usize);
+        gate.process(&mut quiet, -40.0);
+        assert_eq!(peak(&quiet), 0.0, "el fondo por debajo del umbral se silencia");
+        // Voz a −14 dBFS: la puerta se abre y deja pasar la señal.
+        let mut gate = NoiseGate::default();
+        let mut voice = sine(300.0, 0.2, SAMPLE_RATE as usize);
+        gate.process(&mut voice, -40.0);
+        let tail = rms(&voice[SAMPLE_RATE as usize / 2..]);
+        assert!((tail - 0.2 / std::f32::consts::SQRT_2).abs() < 0.02, "la voz pasa: {tail}");
+        // Al callar se cierra tras la retención (120 ms) y la liberación.
+        let mut silence = vec![[0.0f32; 2]; SAMPLE_RATE as usize];
+        gate.process(&mut silence, -40.0);
+        assert!(rms(&silence[SAMPLE_RATE as usize * 3 / 4..]) < 1e-4);
+    }
+
+    #[test]
+    fn noise_suppression_reduces_steady_noise_and_stays_finite() {
+        let mut seed = 0x1234_5678u32;
+        let mut frames: Vec<[f32; 2]> = (0..SAMPLE_RATE as usize * 2)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let s = ((seed >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0) * 0.02;
+                [s, s]
+            })
+            .collect();
+        let input = frames.clone();
+        let mut suppressor = NoiseSuppressor::default();
+        for block in frames.chunks_mut(1024) {
+            suppressor.process(block);
+        }
+        assert!(frames.iter().flatten().all(|x| x.is_finite()), "nunca sale NaN");
+        let before = rms(&input[SAMPLE_RATE as usize / 2..]);
+        let after = rms(&frames[SAMPLE_RATE as usize / 2..]);
+        assert!(after < before * 0.5, "RNNoise debe bajar el ruido constante: {before} → {after}");
     }
 
     #[test]

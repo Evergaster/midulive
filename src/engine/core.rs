@@ -883,6 +883,8 @@ impl Engine {
         mixer.mic.set_volume(audio.mic_volume);
         mixer.mic.set_muted(audio.mic_muted);
         mixer.mic.set_voice_processing(audio.voice_processing);
+        mixer.mic.set_noise_suppression(audio.noise_suppression);
+        mixer.mic.set_noise_gate(audio.noise_gate, audio.noise_gate_db);
         mixer.system.set_volume(audio.system_volume);
         mixer.system.set_muted(audio.system_muted);
         mixer.set_app_bus(audio.app_volume, audio.app_muted);

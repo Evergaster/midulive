@@ -16,6 +16,8 @@ dirs = "7.0.0"
 getrandom = "0.3"
 gpui-kit = "0.10.0"
 log = "0.4.35"
+# Eliminación de ruido del micrófono (RNNoise puro en Rust, sin C ni runtime).
+nnnoiseless = { version = "0.5.2", default-features = false }
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
 rustix = { version = "1", features = ["event", "fs"] }
