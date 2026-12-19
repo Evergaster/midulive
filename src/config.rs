@@ -331,17 +331,32 @@ pub enum RecordQuality {
     High,
     /// Calidad muy alta (archivos más grandes, máxima nitidez para texto y edición).
     Indistinguishable,
+    /// Calidad media: archivos mucho más ligeros que alta, buena nitidez.
+    Medium,
+    /// Calidad baja: pensada para sesiones largas con poco espacio de disco.
+    Low,
+    /// Calidad extra baja: mínima carga de disco para grabaciones largas o básicas.
+    ExtraLow,
 }
 
 impl RecordQuality {
-    pub const ALL: [RecordQuality; 3] =
-        [RecordQuality::High, RecordQuality::Indistinguishable, RecordQuality::SameAsStream];
+    pub const ALL: [RecordQuality; 6] = [
+        RecordQuality::Indistinguishable,
+        RecordQuality::High,
+        RecordQuality::Medium,
+        RecordQuality::Low,
+        RecordQuality::ExtraLow,
+        RecordQuality::SameAsStream,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             RecordQuality::SameAsStream => tr("Igual que la emisión", "Same as stream"),
             RecordQuality::High => tr("Alta calidad (recomendado)", "High quality (recommended)"),
             RecordQuality::Indistinguishable => tr("Calidad muy alta (archivos grandes)", "Very high quality (large files)"),
+            RecordQuality::Medium => tr("Calidad media", "Medium quality"),
+            RecordQuality::Low => tr("Calidad baja", "Low quality"),
+            RecordQuality::ExtraLow => tr("Calidad extra baja", "Extra low quality"),
         }
     }
 
@@ -352,8 +367,11 @@ impl RecordQuality {
     pub fn vt_quality(self) -> Option<f32> {
         match self {
             RecordQuality::SameAsStream => None,
-            RecordQuality::High => Some(0.84),
             RecordQuality::Indistinguishable => Some(0.92),
+            RecordQuality::High => Some(0.84),
+            RecordQuality::Medium => Some(0.64),
+            RecordQuality::Low => Some(0.44),
+            RecordQuality::ExtraLow => Some(0.24),
         }
     }
 
@@ -362,13 +380,23 @@ impl RecordQuality {
     pub fn bitrate_kbps(self, width: u32, height: u32, fps: u32) -> Option<u32> {
         let base = match self {
             RecordQuality::SameAsStream => return None,
-            RecordQuality::High => 18_000.0,
             RecordQuality::Indistinguishable => 35_000.0,
+            RecordQuality::High => 18_000.0,
+            RecordQuality::Medium => 6_000.0,
+            RecordQuality::Low => 3_000.0,
+            RecordQuality::ExtraLow => 1_500.0,
         };
         let pixels = (f64::from(width.max(1)) * f64::from(height.max(1))) / (1920.0 * 1080.0);
         let rate = (f64::from(fps.max(1)) / 30.0).powf(0.7);
         let kbps = (base * pixels * rate / 500.0).round() as u32 * 500;
-        Some(kbps.clamp(4_000, 120_000))
+        let min = match self {
+            RecordQuality::ExtraLow => 300,
+            RecordQuality::Low => 600,
+            RecordQuality::Medium => 1_200,
+            RecordQuality::Indistinguishable | RecordQuality::High => 4_000,
+            RecordQuality::SameAsStream => unreachable!(),
+        };
+        Some(kbps.clamp(min, 120_000))
     }
 }
 
@@ -2252,6 +2280,32 @@ mod tests {
         config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap().enabled = true;
         assert_eq!(config.stream_bitrate(Canvas::Main), 8_000);
         assert_eq!(config.stream_bitrate(Canvas::Vertical), config.vertical.bitrate_kbps, "cada lienzo, los suyos");
+    }
+
+    #[test]
+    fn recording_quality_presets_cover_lower_bitrates_in_order() {
+        let hd = |q: RecordQuality| q.bitrate_kbps(1920, 1080, 30).unwrap();
+        assert_eq!(hd(RecordQuality::Indistinguishable), 35_000);
+        assert_eq!(hd(RecordQuality::High), 18_000);
+        assert_eq!(hd(RecordQuality::Medium), 6_000);
+        assert_eq!(hd(RecordQuality::Low), 3_000);
+        assert_eq!(hd(RecordQuality::ExtraLow), 1_500);
+        for pair in [
+            RecordQuality::Indistinguishable,
+            RecordQuality::High,
+            RecordQuality::Medium,
+            RecordQuality::Low,
+            RecordQuality::ExtraLow,
+        ]
+        .windows(2)
+        {
+            assert!(hd(pair[0]) > hd(pair[1]), "{:?} debe superar a {:?}", pair[0], pair[1]);
+        }
+        assert_eq!(RecordQuality::SameAsStream.bitrate_kbps(1920, 1080, 30), None);
+        // El bitrate escala con la resolución y respeta mínimos propios.
+        assert!(hd(RecordQuality::Medium) > RecordQuality::Medium.bitrate_kbps(1280, 720, 30).unwrap());
+        assert!(RecordQuality::ExtraLow.bitrate_kbps(640, 360, 30).unwrap() >= 300);
+        assert_eq!(RecordQuality::ALL.last(), Some(&RecordQuality::SameAsStream));
     }
 
     #[test]

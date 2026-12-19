@@ -1383,16 +1383,35 @@ impl SettingsView {
             RecordCodec::Hevc => "HEVC",
             RecordCodec::H264 => "H.264",
         };
+        let record_kbps = quality
+            .bitrate_kbps(m.config.video.width, m.config.video.height, m.config.video.fps)
+            .unwrap_or(0);
+        let mb_per_min = u64::from(record_kbps) * 60 / (8 * 1024);
         let summary = match quality {
-            RecordQuality::High => trf!(
-                "Usa un codificador {codec_name} por hardware propio con calidad constante alta ({}×{} {} fps): texto y detalles nítidos sin depender del bitrate de emisión.",
-                "Uses its own {codec_name} hardware encoder at high constant quality ({}×{} {} fps): sharp text and detail regardless of the stream bitrate.",
-                m.config.video.width, m.config.video.height, m.config.video.fps,
-            ),
             RecordQuality::Indistinguishable => trf!(
-                "Usa un codificador {codec_name} por hardware propio con calidad casi sin pérdidas ({}×{} {} fps): máxima nitidez para edición y texto pequeño.",
-                "Uses its own {codec_name} hardware encoder at near-lossless quality ({}×{} {} fps): maximum sharpness for editing and small text.",
-                m.config.video.width, m.config.video.height, m.config.video.fps,
+                "Usa un codificador {codec_name} por hardware propio con calidad casi sin pérdidas ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): máxima nitidez para edición y texto pequeño.",
+                "Uses its own {codec_name} hardware encoder at near-lossless quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): maximum sharpness for editing and small text.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
+            ),
+            RecordQuality::High => trf!(
+                "Usa un codificador {codec_name} por hardware propio con calidad constante alta ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): texto y detalles nítidos sin depender del bitrate de emisión.",
+                "Uses its own {codec_name} hardware encoder at high constant quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): sharp text and detail regardless of the stream bitrate.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
+            ),
+            RecordQuality::Medium => trf!(
+                "Usa un codificador {codec_name} por hardware propio con calidad media ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): buen equilibrio entre nitidez y tamaño de archivo.",
+                "Uses its own {codec_name} hardware encoder at medium quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): a good balance between sharpness and file size.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
+            ),
+            RecordQuality::Low => trf!(
+                "Usa un codificador {codec_name} por hardware propio con calidad baja ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): archivos ligeros para sesiones largas.",
+                "Uses its own {codec_name} hardware encoder at low quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): lightweight files for long sessions.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
+            ),
+            RecordQuality::ExtraLow => trf!(
+                "Usa un codificador {codec_name} por hardware propio con calidad extra baja ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): mínima carga de disco para grabaciones muy largas o pantalla básica.",
+                "Uses its own {codec_name} hardware encoder at extra low quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): minimal disk use for very long recordings or basic screen capture.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
             ),
             RecordQuality::SameAsStream => tr(
                 "La grabación reutiliza el vídeo ya codificado para el directo: no añade carga al codificador.",
@@ -1428,8 +1447,8 @@ impl SettingsView {
                         row(
                             tr("Calidad", "Quality"),
                             Some(tr(
-                                "Alta calidad graba con mayor nitidez y color fiel sin depender del bitrate de emisión.",
-                                "High quality records sharper, with accurate color, regardless of the stream bitrate.",
+                                "A menor calidad, archivos más ligeros. Alta y muy alta dan máxima nitidez; media, baja y extra baja usan el mismo codificador propio con un bitrate objetivo menor.",
+                                "Lower quality means lighter files. High and very high give maximum sharpness; medium, low and extra low use the same dedicated encoder with a lower target bitrate.",
                             )),
                             choice(
                                 "record-quality",
